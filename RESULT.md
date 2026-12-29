@@ -12,6 +12,7 @@ On macOS, these passed on 2026-12-29:
 
 - `cargo fmt --all -- --check`
 - `cargo check --workspace --locked`
+- `cargo test --workspace --locked` — 20 tests passed, including the CLI/daemon restart integration test.
 - `cargo test -p weave-crypto -p weave-proto -p weave-transport -p weave-tun -p weave-relay --locked` — 13 tests passed.
 - `cargo test -p mesh-daemon --locked` — 6 tests passed.
 - `cargo clippy -p weave-crypto -p weave-proto -p weave-transport -p weave-tun -p weave-relay -p mesh-cli --locked -- -D warnings`
@@ -20,7 +21,7 @@ On macOS, these passed on 2026-12-29:
 
 `cargo check --workspace --locked` also passed inside OrbStack's Linux `rust:1.91-bookworm` container.
 
-The full workspace test command still fails at `crates/mesh-cli/tests/daemon_restart.rs`: the test sends `relay true`/`relay false`, while the CLI's `RelayMode` accepts `on`/`off`. The six daemon unit tests pass, the CLI code compiles, and workspace Clippy passes. This leaves one failing integration test with a test/CLI argument mismatch.
+The first workspace test attempt caught a mismatch between the restart test's boolean relay arguments and the CLI's `on`/`off` values. The test was corrected, and the full workspace suite passed on rerun.
 
 The TLS tests assert that the configured provider contains only `X25519MLKEM768` and reject a classical `X25519`-only TLS peer in both client/server orientations.
 
