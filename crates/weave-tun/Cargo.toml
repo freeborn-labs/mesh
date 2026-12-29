@@ -1,0 +1,14 @@
+[package]
+name = "weave-tun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+tun-rs.workspace = true
+weave-proto.workspace = true
+weave-crypto.workspace = true
+weave-transport.workspace = true

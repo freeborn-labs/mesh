@@ -1,0 +1,544 @@
+use async_trait::async_trait;
+use quinn::Endpoint;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use thiserror::Error;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use weave_proto::{Frame, MAX_CONTROL_FRAME};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportKind {
+    Quic,
+    TlsTcp,
+}
+
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error("could not bind transport: {0}")]
+    Bind(String),
+    #[error("QUIC connection failed: {0}")]
+    Quic(String),
+    #[error("TCP/TLS connection failed: {0}")]
+    Tls(String),
+    #[error("transport frame is malformed")]
+    MalformedFrame,
+    #[error("no transport connected")]
+    Unavailable,
+}
+
+#[async_trait]
+pub trait Link: Send + Sync {
+    fn kind(&self) -> TransportKind;
+    async fn negotiated_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        None
+    }
+    async fn send_frame(&self, frame: &[u8]) -> Result<(), TransportError>;
+    async fn recv_frame(&self) -> Result<Vec<u8>, TransportError>;
+}
+
+#[async_trait]
+pub trait Transport: Send + Sync {
+    fn kind(&self) -> TransportKind;
+    async fn accept(&self) -> Result<Box<dyn Link>, TransportError>;
+    async fn connect(&self, address: SocketAddr) -> Result<Box<dyn Link>, TransportError>;
+}
+
+pub fn hybrid_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    })
+}
+
+pub fn tls13_client_config(
+    roots: rustls::RootCertStore,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let builder = rustls::ClientConfig::builder_with_provider(hybrid_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    Ok(Arc::new(
+        builder.with_root_certificates(roots).with_no_client_auth(),
+    ))
+}
+
+pub fn tls13_server_config(
+    certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    let builder = rustls::ServerConfig::builder_with_provider(hybrid_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    let config = builder
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    Ok(Arc::new(config))
+}
+
+pub fn tls13_client_config_with_identity(
+    roots: rustls::RootCertStore,
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let builder = rustls::ClientConfig::builder_with_provider(hybrid_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    let config = builder
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certificates, key)
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    Ok(Arc::new(config))
+}
+
+pub fn tls13_server_config_with_client_roots(
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    client_roots: rustls::RootCertStore,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    let builder = rustls::ServerConfig::builder_with_provider(hybrid_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        hybrid_crypto_provider(),
+    )
+    .build()
+    .map_err(|error| TransportError::Tls(error.to_string()))?;
+    let config = builder
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certificates, key)
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
+    Ok(Arc::new(config))
+}
+
+pub struct QuicTransport {
+    endpoint: Endpoint,
+    server_name: String,
+}
+
+impl QuicTransport {
+    pub fn client(
+        bind: SocketAddr,
+        roots: rustls::RootCertStore,
+        server_name: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let tls = (*tls13_client_config(roots)?).clone();
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
+        let mut endpoint =
+            Endpoint::client(bind).map_err(|error| TransportError::Bind(error.to_string()))?;
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        Ok(Self {
+            endpoint,
+            server_name: server_name.into(),
+        })
+    }
+
+    pub fn server(
+        bind: SocketAddr,
+        certificates: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, TransportError> {
+        let tls = (*tls13_server_config(certificates, key)?).clone();
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
+        let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let endpoint = Endpoint::server(config, bind)
+            .map_err(|error| TransportError::Bind(error.to_string()))?;
+        Ok(Self {
+            endpoint,
+            server_name: String::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Transport for QuicTransport {
+    fn kind(&self) -> TransportKind {
+        TransportKind::Quic
+    }
+
+    async fn accept(&self) -> Result<Box<dyn Link>, TransportError> {
+        let incoming = self
+            .endpoint
+            .accept()
+            .await
+            .ok_or(TransportError::Unavailable)?;
+        let connection = incoming
+            .await
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
+        Ok(Box::new(QuicLink { connection }))
+    }
+
+    async fn connect(&self, address: SocketAddr) -> Result<Box<dyn Link>, TransportError> {
+        let connection = self
+            .endpoint
+            .connect(address, &self.server_name)
+            .map_err(|error| TransportError::Quic(error.to_string()))?
+            .await
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
+        Ok(Box::new(QuicLink { connection }))
+    }
+}
+
+struct QuicLink {
+    connection: quinn::Connection,
+}
+
+#[async_trait]
+impl Link for QuicLink {
+    fn kind(&self) -> TransportKind {
+        TransportKind::Quic
+    }
+
+    async fn send_frame(&self, frame: &[u8]) -> Result<(), TransportError> {
+        Frame::decode(frame).map_err(|_| TransportError::MalformedFrame)?;
+        self.connection
+            .send_datagram(frame.to_vec().into())
+            .map_err(|error| TransportError::Quic(error.to_string()))
+    }
+
+    async fn recv_frame(&self) -> Result<Vec<u8>, TransportError> {
+        let frame = self
+            .connection
+            .read_datagram()
+            .await
+            .map_err(|error| TransportError::Quic(error.to_string()))?
+            .to_vec();
+        Frame::decode(&frame).map_err(|_| TransportError::MalformedFrame)?;
+        Ok(frame)
+    }
+}
+
+pub struct TlsTcpTransport {
+    connector: Option<TlsConnector>,
+    acceptor: Option<TlsAcceptor>,
+    listener: Option<TcpListener>,
+    server_name: String,
+}
+
+impl TlsTcpTransport {
+    pub fn client(
+        roots: rustls::RootCertStore,
+        server_name: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let connector = TlsConnector::from(tls13_client_config(roots)?);
+        Ok(Self {
+            connector: Some(connector),
+            acceptor: None,
+            listener: None,
+            server_name: server_name.into(),
+        })
+    }
+
+    pub fn server(
+        listener: TcpListener,
+        certificates: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, TransportError> {
+        let acceptor = TlsAcceptor::from(tls13_server_config(certificates, key)?);
+        Ok(Self {
+            connector: None,
+            acceptor: Some(acceptor),
+            listener: Some(listener),
+            server_name: String::new(),
+        })
+    }
+
+    pub fn client_with_identity(
+        roots: rustls::RootCertStore,
+        certificates: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        server_name: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let connector =
+            TlsConnector::from(tls13_client_config_with_identity(roots, certificates, key)?);
+        Ok(Self {
+            connector: Some(connector),
+            acceptor: None,
+            listener: None,
+            server_name: server_name.into(),
+        })
+    }
+
+    pub fn server_with_client_roots(
+        listener: TcpListener,
+        certificates: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        client_roots: rustls::RootCertStore,
+    ) -> Result<Self, TransportError> {
+        let acceptor = TlsAcceptor::from(tls13_server_config_with_client_roots(
+            certificates,
+            key,
+            client_roots,
+        )?);
+        Ok(Self {
+            connector: None,
+            acceptor: Some(acceptor),
+            listener: Some(listener),
+            server_name: String::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Transport for TlsTcpTransport {
+    fn kind(&self) -> TransportKind {
+        TransportKind::TlsTcp
+    }
+
+    async fn accept(&self) -> Result<Box<dyn Link>, TransportError> {
+        let listener = self.listener.as_ref().ok_or(TransportError::Unavailable)?;
+        let acceptor = self.acceptor.as_ref().ok_or(TransportError::Unavailable)?;
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        let stream = acceptor
+            .accept(stream)
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        Ok(Box::new(TlsTcpLink {
+            stream: tokio::sync::Mutex::new(stream.into()),
+        }))
+    }
+
+    async fn connect(&self, address: SocketAddr) -> Result<Box<dyn Link>, TransportError> {
+        let connector = self.connector.as_ref().ok_or(TransportError::Unavailable)?;
+        let stream = TcpStream::connect(address)
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        let name = rustls::pki_types::ServerName::try_from(self.server_name.clone())
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        let stream = connector
+            .connect(name, stream)
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        Ok(Box::new(TlsTcpLink {
+            stream: tokio::sync::Mutex::new(stream.into()),
+        }))
+    }
+}
+
+struct TlsTcpLink {
+    stream: tokio::sync::Mutex<tokio_rustls::TlsStream<TcpStream>>,
+}
+
+#[async_trait]
+impl Link for TlsTcpLink {
+    fn kind(&self) -> TransportKind {
+        TransportKind::TlsTcp
+    }
+
+    async fn negotiated_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        self.stream
+            .lock()
+            .await
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name())
+    }
+
+    async fn send_frame(&self, frame: &[u8]) -> Result<(), TransportError> {
+        Frame::decode(frame).map_err(|_| TransportError::MalformedFrame)?;
+        let len = u16::try_from(frame.len()).map_err(|_| TransportError::MalformedFrame)?;
+        let mut stream = self.stream.lock().await;
+        stream
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        stream
+            .write_all(frame)
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))
+    }
+
+    async fn recv_frame(&self) -> Result<Vec<u8>, TransportError> {
+        let mut stream = self.stream.lock().await;
+        let len = stream
+            .read_u16()
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))? as usize;
+        if !(12..=MAX_CONTROL_FRAME).contains(&len) {
+            return Err(TransportError::MalformedFrame);
+        }
+        let mut frame = vec![0; len];
+        stream
+            .read_exact(&mut frame)
+            .await
+            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        Frame::decode(&frame).map_err(|_| TransportError::MalformedFrame)?;
+        Ok(frame)
+    }
+}
+
+pub async fn happy_eyeballs(
+    quic: &dyn Transport,
+    tcp: &dyn Transport,
+    address: SocketAddr,
+    probe_window: Duration,
+) -> Result<Box<dyn Link>, TransportError> {
+    match tokio::time::timeout(probe_window, quic.connect(address)).await {
+        Ok(Ok(link)) => Ok(link),
+        Ok(Err(_)) | Err(_) => tcp.connect(SocketAddr::new(address.ip(), 443)).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::BufReader,
+        sync::atomic::{AtomicU16, Ordering},
+    };
+    use tokio::net::TcpListener;
+
+    static OBSERVED_PORT: AtomicU16 = AtomicU16::new(0);
+
+    struct ProbeTransport {
+        kind: TransportKind,
+        fails: bool,
+    }
+    struct ProbeLink {
+        kind: TransportKind,
+    }
+
+    #[async_trait]
+    impl Link for ProbeLink {
+        fn kind(&self) -> TransportKind {
+            self.kind
+        }
+        async fn send_frame(&self, _: &[u8]) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn recv_frame(&self) -> Result<Vec<u8>, TransportError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl Transport for ProbeTransport {
+        fn kind(&self) -> TransportKind {
+            self.kind
+        }
+        async fn accept(&self) -> Result<Box<dyn Link>, TransportError> {
+            Err(TransportError::Unavailable)
+        }
+        async fn connect(&self, address: SocketAddr) -> Result<Box<dyn Link>, TransportError> {
+            if self.kind == TransportKind::TlsTcp {
+                OBSERVED_PORT.store(address.port(), Ordering::Relaxed);
+            }
+            if self.fails {
+                return Err(TransportError::Unavailable);
+            }
+            Ok(Box::new(ProbeLink { kind: self.kind }))
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_udp_falls_back_to_tls_tcp_443() -> Result<(), TransportError> {
+        let quic = ProbeTransport {
+            kind: TransportKind::Quic,
+            fails: true,
+        };
+        let tcp = ProbeTransport {
+            kind: TransportKind::TlsTcp,
+            fails: false,
+        };
+        let address = "192.0.2.1:4444"
+            .parse()
+            .map_err(|_| TransportError::Unavailable)?;
+        let link = happy_eyeballs(&quic, &tcp, address, Duration::from_millis(10)).await?;
+        assert_eq!(link.kind(), TransportKind::TlsTcp);
+        assert_eq!(OBSERVED_PORT.load(Ordering::Relaxed), 443);
+        Ok(())
+    }
+
+    #[test]
+    fn provider_allows_only_hybrid_group() {
+        let provider = hybrid_crypto_provider();
+        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    fn classical_provider() -> Arc<CryptoProvider> {
+        Arc::new(CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519],
+            ..aws_lc_rs::default_provider()
+        })
+    }
+
+    fn test_certificates() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        let cert_file = std::fs::File::open("tests/fixtures/test-cert.pem").unwrap();
+        let certs = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key_file = std::fs::File::open("tests/fixtures/test-key.pem").unwrap();
+        let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+            .unwrap()
+            .unwrap();
+        (certs, key)
+    }
+
+    fn client_config(provider: Arc<CryptoProvider>) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(test_certificates().0.remove(0)).unwrap();
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap();
+        Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
+    }
+
+    fn server_config(provider: Arc<CryptoProvider>) -> Arc<rustls::ServerConfig> {
+        let (certificates, key) = test_certificates();
+        let builder = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap();
+        Arc::new(
+            builder
+                .with_no_client_auth()
+                .with_single_cert(certificates, key)
+                .unwrap(),
+        )
+    }
+
+    async fn incompatible_groups_fail(
+        client_provider: Arc<CryptoProvider>,
+        server_provider: Arc<CryptoProvider>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(server_config(server_provider));
+        let connector = TlsConnector::from(client_config(client_provider));
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await
+        };
+        let client = async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            connector.connect(name, stream).await
+        };
+        let (client_result, server_result) = tokio::join!(client, server);
+        assert!(client_result.is_err() || server_result.is_err());
+    }
+
+    #[tokio::test]
+    async fn classical_only_peer_is_rejected_in_both_directions() {
+        incompatible_groups_fail(hybrid_crypto_provider(), classical_provider()).await;
+        incompatible_groups_fail(classical_provider(), hybrid_crypto_provider()).await;
+    }
+}

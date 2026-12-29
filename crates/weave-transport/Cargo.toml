@@ -1,0 +1,22 @@
+[package]
+name = "weave-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+postcard.workspace = true
+quinn.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile = "2"
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+weave-crypto.workspace = true
+weave-proto.workspace = true

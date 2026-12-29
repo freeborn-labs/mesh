@@ -1,0 +1,15 @@
+[package]
+name = "weave-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+snow.workspace = true
+thiserror.workspace = true
+weave-proto.workspace = true
+zeroize.workspace = true
+x25519-dalek.workspace = true
