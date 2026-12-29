@@ -6,7 +6,7 @@ use crate::Link;
 
 pub struct PeerSession {
     link: Box<dyn Link>,
-    noise: NoiseSession,
+    noise: tokio::sync::Mutex<NoiseSession>,
     peer_id: PeerId,
     route_id: [u8; 8],
     negotiated_group: Option<rustls::NamedGroup>,
@@ -50,7 +50,7 @@ impl PeerSession {
 
         Ok(Self {
             link,
-            noise: handshake.into_session()?,
+            noise: tokio::sync::Mutex::new(handshake.into_session()?),
             peer_id: expected_peer,
             route_id,
             negotiated_group,
@@ -89,7 +89,7 @@ impl PeerSession {
 
         Ok(Self {
             link,
-            noise: handshake.into_session()?,
+            noise: tokio::sync::Mutex::new(handshake.into_session()?),
             peer_id,
             route_id,
             negotiated_group,
@@ -108,29 +108,59 @@ impl PeerSession {
         self.link.kind()
     }
 
-    pub async fn send(&mut self, plaintext: &[u8]) -> Result<()> {
+    pub async fn send(&self, plaintext: &[u8]) -> Result<()> {
+        let frame = self.encrypt_data(plaintext).await?;
+        self.link
+            .send_reliable_frame(&frame)
+            .await
+            .context("sending encrypted reliable data")
+    }
+
+    pub async fn send_packet(&self, packet: &[u8]) -> Result<()> {
+        let frame = self.encrypt_data(packet).await?;
+        self.link
+            .send_reliable_frame(&frame)
+            .await
+            .context("sending encrypted packet")
+    }
+
+    async fn encrypt_data(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         if plaintext.len() + 16 + weave_proto::HEADER_LEN > MAX_DATA_FRAME {
             bail!("encrypted payload exceeds the Weave data frame limit");
         }
         let mut ciphertext = vec![0; plaintext.len() + 16];
-        let size = self.noise.encrypt(plaintext, &mut ciphertext)?;
+        let size = self
+            .noise
+            .lock()
+            .await
+            .encrypt(plaintext, &mut ciphertext)?;
         ciphertext.truncate(size);
-        send_frame(
-            self.link.as_ref(),
-            MessageType::Data,
-            self.route_id,
-            &ciphertext,
-        )
-        .await
+        Ok(Frame::new(MessageType::Data, self.route_id, 0, ciphertext).encode()?)
     }
 
-    pub async fn receive(&mut self) -> Result<Vec<u8>> {
-        let frame = receive_frame(self.link.as_ref(), MessageType::Data).await?;
+    pub async fn receive(&self) -> Result<Vec<u8>> {
+        let bytes = self.link.recv_reliable_frame().await?;
+        self.decrypt_data(&bytes).await
+    }
+
+    pub async fn receive_any(&self) -> Result<Vec<u8>> {
+        self.receive().await
+    }
+
+    async fn decrypt_data(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let frame = Frame::decode(bytes)?;
+        if frame.header.message_type != MessageType::Data {
+            bail!("received unexpected Weave data type");
+        }
         if frame.header.routing_id != self.route_id {
             bail!("peer changed the ephemeral routing ID");
         }
         let mut plaintext = vec![0; frame.payload.len()];
-        let size = self.noise.decrypt(&frame.payload, &mut plaintext)?;
+        let size = self
+            .noise
+            .lock()
+            .await
+            .decrypt(&frame.payload, &mut plaintext)?;
         plaintext.truncate(size);
         Ok(plaintext)
     }
@@ -266,8 +296,8 @@ mod tests {
             ),
             PeerSession::accept(responder_link, &responder_identity, None),
         );
-        let mut initiator = initiator?;
-        let mut responder = responder?;
+        let initiator = initiator?;
+        let responder = responder?;
         assert_eq!(initiator.peer_id(), responder_identity.peer_id());
         assert_eq!(responder.peer_id(), initiator_identity.peer_id());
         assert_eq!(
@@ -279,6 +309,30 @@ mod tests {
         assert_eq!(responder.receive().await?, b"encrypted request");
         responder.send(b"encrypted response").await?;
         assert_eq!(initiator.receive().await?, b"encrypted response");
+        initiator.send_packet(b"encrypted IP packet").await?;
+        assert_eq!(responder.receive_any().await?, b"encrypted IP packet");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_session_rejects_a_non_paired_identity() {
+        let initiator_identity = Identity::from_seed([51; 32]);
+        let responder_identity = Identity::from_seed([52; 32]);
+        let wrong_identity = Identity::from_seed([53; 32]);
+        let (initiator_link, responder_link) = memory_pair();
+        let (initiator, responder) = tokio::join!(
+            PeerSession::initiate(
+                initiator_link,
+                &initiator_identity,
+                responder_identity.peer_id(),
+            ),
+            PeerSession::accept(
+                responder_link,
+                &responder_identity,
+                Some(wrong_identity.peer_id()),
+            ),
+        );
+        assert!(initiator.is_ok());
+        assert!(responder.is_err());
     }
 }

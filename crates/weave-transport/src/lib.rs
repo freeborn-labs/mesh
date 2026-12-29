@@ -164,6 +164,96 @@ impl QuicTransport {
             server_name: String::new(),
         })
     }
+
+    pub async fn connect_relay(
+        &self,
+        address: SocketAddr,
+        slot: [u8; 8],
+        token: Option<&[u8]>,
+    ) -> Result<Box<dyn Link>, TransportError> {
+        let link = self.connect(address).await?;
+        if let Some(token) = token {
+            let auth = Frame::new(
+                weave_proto::MessageType::RelayAuth,
+                [0; 8],
+                0,
+                token.to_vec(),
+            )
+            .encode()
+            .map_err(|_| TransportError::MalformedFrame)?;
+            link.send_reliable_frame(&auth).await?;
+        }
+        let bind = Frame::new(weave_proto::MessageType::RelayBind, slot, 0, Vec::new())
+            .encode()
+            .map_err(|_| TransportError::MalformedFrame)?;
+        link.send_reliable_frame(&bind).await?;
+        let acknowledgement = link.recv_reliable_frame().await?;
+        let acknowledgement =
+            Frame::decode(&acknowledgement).map_err(|_| TransportError::MalformedFrame)?;
+        if acknowledgement.header.message_type != weave_proto::MessageType::RelayBind
+            || acknowledgement.header.routing_id != slot
+        {
+            return Err(TransportError::MalformedFrame);
+        }
+        Ok(Box::new(RelayedLink { link, slot }))
+    }
+}
+
+struct RelayedLink {
+    link: Box<dyn Link>,
+    slot: [u8; 8],
+}
+
+impl RelayedLink {
+    fn wrap(&self, frame: &[u8]) -> Result<Vec<u8>, TransportError> {
+        Frame::decode(frame).map_err(|_| TransportError::MalformedFrame)?;
+        Frame::new(
+            weave_proto::MessageType::RelayForward,
+            self.slot,
+            0,
+            frame.to_vec(),
+        )
+        .encode()
+        .map_err(|_| TransportError::MalformedFrame)
+    }
+
+    fn unwrap(&self, bytes: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let frame = Frame::decode(bytes).map_err(|_| TransportError::MalformedFrame)?;
+        if frame.header.message_type != weave_proto::MessageType::RelayForward
+            || frame.header.routing_id != self.slot
+        {
+            return Err(TransportError::MalformedFrame);
+        }
+        Frame::decode(&frame.payload).map_err(|_| TransportError::MalformedFrame)?;
+        Ok(frame.payload)
+    }
+}
+
+#[async_trait]
+impl Link for RelayedLink {
+    fn kind(&self) -> TransportKind {
+        TransportKind::Quic
+    }
+
+    async fn negotiated_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        self.link.negotiated_key_exchange_group().await
+    }
+
+    async fn send_frame(&self, frame: &[u8]) -> Result<(), TransportError> {
+        self.link.send_frame(&self.wrap(frame)?).await
+    }
+
+    async fn recv_frame(&self) -> Result<Vec<u8>, TransportError> {
+        self.unwrap(&self.link.recv_frame().await?)
+    }
+
+    async fn send_reliable_frame(&self, frame: &[u8]) -> Result<(), TransportError> {
+        self.link.send_reliable_frame(&self.wrap(frame)?).await
+    }
+
+    async fn recv_reliable_frame(&self) -> Result<Vec<u8>, TransportError> {
+        self.unwrap(&self.link.recv_reliable_frame().await?)
+    }
 }
 
 #[async_trait]
