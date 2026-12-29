@@ -668,7 +668,6 @@ async fn run_relay_worker(worker: RelayWorker) {
             Ok::<(), anyhow::Error>(())
         }
         .await;
-        sessions.lock().await.remove(&peer_text);
         if let Err(error) = attempt {
             tracing::debug!(error = %error, "relay peer session ended");
         }
@@ -733,7 +732,10 @@ async fn run_relay_session(
         }
     });
     let (commands, mut command_receiver) = mpsc::channel(8);
-    sessions.lock().await.insert(peer_text.clone(), commands);
+    sessions
+        .lock()
+        .await
+        .insert(peer_text.clone(), commands.clone());
     let mut sequence = 0_u64;
     loop {
         tokio::select! {
@@ -781,7 +783,21 @@ async fn run_relay_session(
         }
     }
     receiver.abort();
-    sessions.lock().await.remove(&peer_text);
+    remove_session_if_current(&sessions, &peer_text, &commands).await;
+}
+
+async fn remove_session_if_current(
+    sessions: &Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>,
+    peer_text: &str,
+    expected: &mpsc::Sender<SessionCommand>,
+) {
+    let mut sessions = sessions.lock().await;
+    if sessions
+        .get(peer_text)
+        .is_some_and(|current| current.same_channel(expected))
+    {
+        sessions.remove(peer_text);
+    }
 }
 
 async fn handle_relay_message(session: &PeerSession, payload: &[u8]) -> Result<()> {
@@ -1872,6 +1888,24 @@ mod tests {
         if let Some(parent) = path.parent() {
             let _ = fs::remove_dir_all(parent);
         }
+    }
+
+    #[tokio::test]
+    async fn stale_relay_session_cleanup_preserves_reconnected_peer_route() {
+        let sessions = Mutex::new(HashMap::new());
+        let (old_sender, _old_receiver) = mpsc::channel(1);
+        let (new_sender, _new_receiver) = mpsc::channel(1);
+        sessions
+            .lock()
+            .await
+            .insert("peer".into(), new_sender.clone());
+
+        remove_session_if_current(&sessions, "peer", &old_sender).await;
+
+        let current = sessions.lock().await.get("peer").cloned();
+        assert!(current.is_some_and(|sender| sender.same_channel(&new_sender)));
+        remove_session_if_current(&sessions, "peer", &new_sender).await;
+        assert!(!sessions.lock().await.contains_key("peer"));
     }
 
     #[test]

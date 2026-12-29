@@ -27,7 +27,13 @@ The latest workspace checks after relay/TUN integration passed:
 - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked --offline`
 - Linux binaries built in an OrbStack `rust:1.91-bookworm` builder with the locked dependency set.
 
+After the reconnect cleanup fix, the complete gate passed again: formatting, workspace check, all 32 workspace tests (including the new stale-session cleanup regression), strict Clippy, rustdoc with warnings denied, and `git diff --check`.
+
 The TLS tests assert that the configured provider contains only `X25519MLKEM768` and reject a classical `X25519`-only TLS peer in both client/server orientations.
+
+## Relay disconnect and reconnect lifecycle
+
+Relay session cleanup now removes a peer route only when the map still points to the exact command channel owned by that session. This prevents a delayed disconnect cleanup from deleting a newly reconnected session's route after relay mode is toggled off and back on. A focused regression test simulates old-session cleanup after a replacement route has been installed and confirms the replacement survives; normal cleanup still removes its own route. Relay workers remain cancellation-driven and retry failed connections after a short delay.
 
 The multi-peer TUN route update adds `FREEBORN_MESH_TUN_PEER_ROUTES` as comma-separated `PeerId=IPv4` entries. Routes must use unique private unicast addresses in the configured TUN subnet and may not use the local interface address, subnet address, or broadcast address. Egress packets must use the local TUN source and match a configured destination; inbound packets must use the mapped peer source and target the local TUN address. Unmapped packets and packets without an authenticated active route are dropped. Focused daemon tests cover two destinations, unknown destinations, local source checks, inbound source/destination checks, duplicate addresses, out-of-subnet addresses, and broadcast rejection.
 
@@ -76,4 +82,4 @@ Peer A configured routes for B at `10.240.0.2` and C at `10.240.0.3`; B and C ea
 - No background QUIC upgrade, production relay enrollment, GUI integration, or deployment has been demonstrated.
 - The proof uses temporary self-signed certificates and a private container network; certificate issuance, device enrollment, and operation across public networks remain out of scope.
 
-The initial iroh-based hybrid handshake note was superseded by this custom rustls/Noise implementation. No Mesh changes were pushed or deployed.
+The initial iroh-based hybrid handshake note was superseded by this custom rustls/Noise implementation. The feature branch and review PR contain the implementation; no deployment was performed.
