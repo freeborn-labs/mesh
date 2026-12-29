@@ -4,7 +4,7 @@
 
 The Rust workspace now has seven crates under `crates/`: `weave-proto`, `weave-crypto`, `weave-transport`, `weave-tun`, `weave-relay`, `mesh-daemon`, and `mesh-cli`. The old desktop UI remains under `apps/mesh-gui` outside the workspace.
 
-The protocol crate implements the 12-byte common header, stream length prefix, size limits, packet decoding, and malformed-input rejection. The crypto crate implements Ed25519 peer identities, signed bindings to X25519 static keys, Noise IK/XX, and authenticated encryption. The transport crate configures TLS 1.3 with AWS-LC and only `X25519MLKEM768`. A reusable `PeerSession` authenticates Noise identities and carries encrypted messages over the daemon's QUIC or TLS/TCP listener. The daemon and CLI persist local pairing and mode state and report the most recent authenticated peer session. Relay mode uses an operator's QUIC relay and refuses direct endpoint fields or silent direct fallback. A configured TUN interface can send encrypted packets through one active relay peer.
+The protocol crate implements the 12-byte common header, stream length prefix, size limits, packet decoding, and malformed-input rejection. The crypto crate implements Ed25519 peer identities, signed bindings to X25519 static keys, Noise IK/XX, and authenticated encryption. The transport crate configures TLS 1.3 with AWS-LC and only `X25519MLKEM768`. A reusable `PeerSession` authenticates Noise identities and carries encrypted messages over the daemon's QUIC or TLS/TCP listener. The daemon and CLI persist local pairing and mode state and report the most recent authenticated peer session. Relay mode uses an operator's QUIC relay and refuses direct endpoint fields or silent direct fallback. TUN routes now map IPv4 destinations to explicitly configured paired peers and validate source and destination addresses on both directions.
 
 ## Checks
 
@@ -28,6 +28,8 @@ The latest workspace checks after relay/TUN integration passed:
 - Linux binaries built in an OrbStack `rust:1.91-bookworm` builder with the locked dependency set.
 
 The TLS tests assert that the configured provider contains only `X25519MLKEM768` and reject a classical `X25519`-only TLS peer in both client/server orientations.
+
+The multi-peer TUN route update adds `FREEBORN_MESH_TUN_PEER_ROUTES` as comma-separated `PeerId=IPv4` entries. Routes must use unique private unicast addresses in the configured TUN subnet and may not use the local interface address, subnet address, or broadcast address. Egress packets must use the local TUN source and match a configured destination; inbound packets must use the mapped peer source and target the local TUN address. Unmapped packets and packets without an authenticated active route are dropped. Focused daemon tests cover two destinations, unknown destinations, local source checks, inbound source/destination checks, duplicate addresses, out-of-subnet addresses, and broadcast rejection.
 
 ## Isolated proof runner
 
@@ -61,7 +63,9 @@ The first live relay attempt exposed a race where the first peer could send its 
 
 ## Remaining gaps
 
-- TUN dispatch currently requires exactly one active paired relay session. It drops packets when there is no session or more than one session because peer route selection is not implemented.
+- The multi-peer TUN route selector is covered by unit tests, but a live multi-peer packet proof has not yet been run. The earlier isolated TUN proof exercised a single peer route.
+- A follow-up three-peer OrbStack attempt did not reach packet exchange. The temporary relay certificate was rejected with `CaUsedAsEndEntity`, so no multi-peer live result is claimed.
+- TUN peer routes are manually configured and IPv4-only; automatic address assignment and IPv6 routing are not implemented.
 - Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
 - Managed relay enrollment, credential issuance/revocation, persistence, and production lifecycle controls are not implemented. Self-hosting has no Freeborn account or credential dependency; the optional token is operator supplied.
 - Quinn does not expose the negotiated key exchange group through the current API. QUIC status reports the hybrid-only provider policy rather than claiming to observe the group. TLS/TCP status reports the group observed in the established rustls connection.

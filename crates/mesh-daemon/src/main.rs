@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufReader, Write},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -73,6 +73,8 @@ struct NetworkRuntime {
     relay_workers: Mutex<HashMap<String, watch::Sender<bool>>>,
     last_session: Arc<Mutex<Option<SessionStatus>>>,
     tun: Option<Arc<TunDevice>>,
+    tun_local_address: Option<Ipv4Addr>,
+    tun_peer_routes: Arc<HashMap<String, Ipv4Addr>>,
     tun_dispatcher_started: AtomicBool,
 }
 
@@ -548,6 +550,8 @@ async fn start_relay_workers(
         tokio::spawn(run_tun_dispatcher(
             Arc::clone(device),
             Arc::clone(&network.relay_sessions),
+            Arc::clone(&network.tun_peer_routes),
+            network.tun_local_address,
         ));
     }
     let local_peer = network.identity.peer_id();
@@ -559,6 +563,7 @@ async fn start_relay_workers(
         let Some(peer_id) = parse_peer_id(&peer_text) else {
             continue;
         };
+        let tun_peer_address = network.tun_peer_routes.get(&peer_text).copied();
         let (stop_sender, stop_receiver) = watch::channel(false);
         workers.insert(peer_text.clone(), stop_sender);
         tokio::spawn(run_relay_worker(RelayWorker {
@@ -571,6 +576,8 @@ async fn start_relay_workers(
             active_sessions: Arc::clone(&network.active_sessions),
             last_session: Arc::clone(&network.last_session),
             tun: network.tun.clone(),
+            tun_local_address: network.tun_local_address,
+            tun_peer_address,
             stop: stop_receiver,
         }));
     }
@@ -595,6 +602,8 @@ struct RelayWorker {
     active_sessions: Arc<AtomicUsize>,
     last_session: Arc<Mutex<Option<SessionStatus>>>,
     tun: Option<Arc<TunDevice>>,
+    tun_local_address: Option<Ipv4Addr>,
+    tun_peer_address: Option<Ipv4Addr>,
     stop: watch::Receiver<bool>,
 }
 
@@ -609,6 +618,8 @@ async fn run_relay_worker(worker: RelayWorker) {
         active_sessions,
         last_session,
         tun,
+        tun_local_address,
+        tun_peer_address,
         mut stop,
     } = worker;
     let slot = relay_slot(local_peer, remote_peer);
@@ -642,11 +653,15 @@ async fn run_relay_worker(worker: RelayWorker) {
             };
             run_relay_session(
                 session,
-                peer_text.clone(),
-                sessions.clone(),
-                active_sessions.clone(),
-                last_session.clone(),
-                tun.clone(),
+                RelaySessionContext {
+                    peer_text: peer_text.clone(),
+                    sessions: sessions.clone(),
+                    active_sessions: active_sessions.clone(),
+                    last_session: last_session.clone(),
+                    tun: tun.clone(),
+                    tun_local_address,
+                    tun_peer_address,
+                },
                 stop.clone(),
             )
             .await;
@@ -667,15 +682,30 @@ async fn run_relay_worker(worker: RelayWorker) {
     }
 }
 
-async fn run_relay_session(
-    session: PeerSession,
+struct RelaySessionContext {
     peer_text: String,
     sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
     active_sessions: Arc<AtomicUsize>,
     last_session: Arc<Mutex<Option<SessionStatus>>>,
     tun: Option<Arc<TunDevice>>,
+    tun_local_address: Option<Ipv4Addr>,
+    tun_peer_address: Option<Ipv4Addr>,
+}
+
+async fn run_relay_session(
+    session: PeerSession,
+    context: RelaySessionContext,
     mut stop: watch::Receiver<bool>,
 ) {
+    let RelaySessionContext {
+        peer_text,
+        sessions,
+        active_sessions,
+        last_session,
+        tun,
+        tun_local_address,
+        tun_peer_address,
+    } = context;
     let Some((key_exchange, evidence)) = session_key_exchange(&session) else {
         return;
     };
@@ -727,6 +757,10 @@ async fn run_relay_session(
             message = incoming.recv() => match message {
                 Some(Ok(message)) => {
                     if tun.as_ref().is_some_and(|_| looks_like_ip_packet(&message)) {
+                        if !is_peer_tun_packet(&message, tun_peer_address, tun_local_address) {
+                            tracing::warn!(peer = %peer_text, "peer TUN packet addresses do not match its configured route");
+                            break;
+                        }
                         if let Some(device) = tun.as_ref()
                             && let Err(error) = device.send(&message).await
                         {
@@ -826,9 +860,48 @@ fn looks_like_ip_packet(packet: &[u8]) -> bool {
     }
 }
 
+fn packet_ipv4_source(packet: &[u8]) -> Option<Ipv4Addr> {
+    looks_like_ipv4_packet(packet)
+        .then(|| Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]))
+}
+
+fn packet_ipv4_destination(packet: &[u8]) -> Option<Ipv4Addr> {
+    looks_like_ipv4_packet(packet)
+        .then(|| Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]))
+}
+
+fn looks_like_ipv4_packet(packet: &[u8]) -> bool {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return false;
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let packet_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    (20..=packet.len()).contains(&header_len) && packet_len == packet.len()
+}
+
+fn is_local_tun_packet(
+    packet: &[u8],
+    local_address: Option<Ipv4Addr>,
+    routes: &HashMap<String, Ipv4Addr>,
+) -> bool {
+    local_address.is_some_and(|address| packet_ipv4_source(packet) == Some(address))
+        && route_for_packet(packet, routes).is_some()
+}
+
+fn is_peer_tun_packet(
+    packet: &[u8],
+    peer_address: Option<Ipv4Addr>,
+    local_address: Option<Ipv4Addr>,
+) -> bool {
+    peer_address.is_some_and(|address| packet_ipv4_source(packet) == Some(address))
+        && local_address.is_some_and(|address| packet_ipv4_destination(packet) == Some(address))
+}
+
 async fn run_tun_dispatcher(
     device: Arc<TunDevice>,
     sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
+    routes: Arc<HashMap<String, Ipv4Addr>>,
+    local_address: Option<Ipv4Addr>,
 ) {
     let mut packet = vec![0; 1_400];
     loop {
@@ -839,18 +912,27 @@ async fn run_tun_dispatcher(
                 break;
             }
         };
-        let senders: Vec<_> = sessions.lock().await.values().cloned().collect();
-        let [sender] = senders.as_slice() else {
-            if !senders.is_empty() {
-                tracing::warn!(
-                    paired_sessions = senders.len(),
-                    "TUN packet has no configured peer route; packet dropped"
-                );
-            }
+        let packet = packet[..size].to_vec();
+        let Some(peer_id) = route_for_packet(&packet, &routes) else {
+            tracing::debug!(
+                "TUN packet is invalid or has no configured peer route; packet dropped"
+            );
             continue;
         };
-        let packet = packet[..size].to_vec();
-        let _ = sender.try_send(SessionCommand::Packet(packet));
+        if !is_local_tun_packet(&packet, local_address, &routes) {
+            tracing::debug!(
+                "TUN packet source does not match the local TUN address; packet dropped"
+            );
+            continue;
+        };
+        let sender = sessions.lock().await.get(peer_id).cloned();
+        let Some(sender) = sender else {
+            tracing::debug!(peer = %peer_id, "TUN route has no active authenticated session");
+            continue;
+        };
+        if sender.try_send(SessionCommand::Packet(packet)).is_err() {
+            tracing::debug!(peer = %peer_id, "TUN peer send queue is full or closed");
+        }
     }
 }
 
@@ -1075,7 +1157,19 @@ async fn load_network_runtime() -> Result<Option<Arc<NetworkRuntime>>> {
     };
     let listener = TlsTcpTransport::server(tcp_listener, certificates, key)?;
     let relay = load_relay_runtime()?;
-    let tun = load_tun_device()?;
+    let tun_config = load_tun_device()?;
+    let tun_peer_routes = load_tun_peer_routes(
+        tun_config
+            .as_ref()
+            .map(|(_, address, prefix)| (*address, *prefix)),
+    )?;
+    if tun_config.is_some() && tun_peer_routes.is_empty() {
+        anyhow::bail!(
+            "FREEBORN_MESH_TUN_ADDRESS requires at least one FREEBORN_MESH_TUN_PEER_ROUTES entry"
+        );
+    }
+    let tun_local_address = tun_config.as_ref().map(|(_, address, _)| *address);
+    let tun = tun_config.map(|(device, _, _)| Arc::new(device));
     Ok(Some(Arc::new(NetworkRuntime {
         identity,
         listener: Arc::new(listener),
@@ -1087,11 +1181,13 @@ async fn load_network_runtime() -> Result<Option<Arc<NetworkRuntime>>> {
         relay_workers: Mutex::new(HashMap::new()),
         last_session: Arc::new(Mutex::new(None)),
         tun,
+        tun_local_address,
+        tun_peer_routes: Arc::new(tun_peer_routes),
         tun_dispatcher_started: AtomicBool::new(false),
     })))
 }
 
-fn load_tun_device() -> Result<Option<Arc<TunDevice>>> {
+fn load_tun_device() -> Result<Option<(TunDevice, Ipv4Addr, u8)>> {
     let Ok(address) = std::env::var("FREEBORN_MESH_TUN_ADDRESS") else {
         return Ok(None);
     };
@@ -1108,15 +1204,73 @@ fn load_tun_device() -> Result<Option<Arc<TunDevice>>> {
         || address.is_unspecified()
         || address.is_multicast()
         || !is_private_or_local(IpAddr::V4(address))
+        || !ipv4_in_prefix(address, address, prefix)
     {
         anyhow::bail!("invalid FREEBORN_MESH_TUN_ADDRESS range");
     }
-    Ok(Some(Arc::new(create_device(
-        "wvtun0",
-        &address.to_string(),
+    Ok(Some((
+        create_device("wvtun0", &address.to_string(), prefix, TransportKind::Quic)?,
+        address,
         prefix,
-        TransportKind::Quic,
-    )?)))
+    )))
+}
+
+fn load_tun_peer_routes(tun: Option<(Ipv4Addr, u8)>) -> Result<HashMap<String, Ipv4Addr>> {
+    let Ok(value) = std::env::var("FREEBORN_MESH_TUN_PEER_ROUTES") else {
+        return Ok(HashMap::new());
+    };
+    let Some((local_address, prefix)) = tun else {
+        anyhow::bail!("FREEBORN_MESH_TUN_PEER_ROUTES requires FREEBORN_MESH_TUN_ADDRESS");
+    };
+    parse_tun_peer_routes(&value, local_address, prefix)
+}
+
+fn parse_tun_peer_routes(
+    value: &str,
+    local_address: Ipv4Addr,
+    prefix: u8,
+) -> Result<HashMap<String, Ipv4Addr>> {
+    let mut routes = HashMap::new();
+    let mut addresses = HashSet::new();
+    for entry in value.split(',') {
+        let (peer, address) = entry
+            .split_once('=')
+            .context("TUN peer routes must use peer-id=IPv4 entries")?;
+        let peer = normalize_peer_id(peer).context("TUN route has an invalid PeerId")?;
+        let address: Ipv4Addr = address
+            .parse()
+            .context("TUN route has an invalid IPv4 address")?;
+        if address == local_address
+            || !is_private_or_local(IpAddr::V4(address))
+            || address.is_unspecified()
+            || address.is_multicast()
+            || !ipv4_in_prefix(address, local_address, prefix)
+            || !addresses.insert(address)
+            || routes.insert(peer, address).is_some()
+        {
+            anyhow::bail!(
+                "TUN peer routes must use unique private addresses inside the TUN subnet"
+            );
+        }
+    }
+    Ok(routes)
+}
+
+fn ipv4_in_prefix(address: Ipv4Addr, network_address: Ipv4Addr, prefix: u8) -> bool {
+    if !(1..=30).contains(&prefix) {
+        return false;
+    }
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    let address = u32::from(address);
+    let network = u32::from(network_address) & mask;
+    address & mask == network && address != network && address != (network | !mask)
+}
+
+fn route_for_packet<'a>(packet: &[u8], routes: &'a HashMap<String, Ipv4Addr>) -> Option<&'a str> {
+    let destination = packet_ipv4_destination(packet)?;
+    routes
+        .iter()
+        .find_map(|(peer, address)| (*address == destination).then_some(peer.as_str()))
 }
 
 fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
@@ -1541,12 +1695,99 @@ mod tests {
         let mut ipv4 = vec![0; 20];
         ipv4[0] = 0x45;
         ipv4[2..4].copy_from_slice(&20_u16.to_be_bytes());
+        ipv4[12..16].copy_from_slice(&[10, 240, 0, 1]);
+        ipv4[16..20].copy_from_slice(&[10, 240, 0, 2]);
         assert!(looks_like_ip_packet(&ipv4));
+        assert_eq!(
+            packet_ipv4_source(&ipv4),
+            Some(Ipv4Addr::new(10, 240, 0, 1))
+        );
+        assert_eq!(
+            packet_ipv4_destination(&ipv4),
+            Some(Ipv4Addr::new(10, 240, 0, 2))
+        );
         assert!(!looks_like_ip_packet(
             b"encrypted text that happens to be long enough"
         ));
         ipv4[3] = 19;
         assert!(!looks_like_ip_packet(&ipv4));
+    }
+
+    #[test]
+    fn tun_routes_select_only_the_configured_peer_for_each_destination() -> Result<()> {
+        let peer_a = peer_id_string(Identity::from_seed([21; 32]).peer_id());
+        let peer_b = peer_id_string(Identity::from_seed([22; 32]).peer_id());
+        let routes = parse_tun_peer_routes(
+            &format!("{peer_a}=10.240.0.2,{peer_b}=10.240.0.3"),
+            Ipv4Addr::new(10, 240, 0, 1),
+            24,
+        )?;
+        let mut packet = vec![0; 20];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&20_u16.to_be_bytes());
+        packet[12..16].copy_from_slice(&[10, 240, 0, 1]);
+        packet[16..20].copy_from_slice(&[10, 240, 0, 3]);
+        assert_eq!(route_for_packet(&packet, &routes), Some(peer_b.as_str()));
+        assert!(is_local_tun_packet(
+            &packet,
+            Some(Ipv4Addr::new(10, 240, 0, 1)),
+            &routes,
+        ));
+        assert!(!is_local_tun_packet(
+            &packet,
+            Some(Ipv4Addr::new(10, 240, 0, 9)),
+            &routes,
+        ));
+        let inbound = [
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 0, 0, 0, 10, 240, 0, 3, 10, 240, 0, 1,
+        ];
+        assert!(is_peer_tun_packet(
+            &inbound,
+            Some(Ipv4Addr::new(10, 240, 0, 3)),
+            Some(Ipv4Addr::new(10, 240, 0, 1)),
+        ));
+        assert!(!is_peer_tun_packet(
+            &inbound,
+            Some(Ipv4Addr::new(10, 240, 0, 4)),
+            Some(Ipv4Addr::new(10, 240, 0, 1)),
+        ));
+        packet[16..20].copy_from_slice(&[10, 240, 0, 9]);
+        assert_eq!(route_for_packet(&packet, &routes), None);
+        assert_eq!(
+            packet_ipv4_source(&packet),
+            Some(Ipv4Addr::new(10, 240, 0, 1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tun_routes_reject_duplicate_or_out_of_subnet_addresses() {
+        let peer_a = peer_id_string(Identity::from_seed([23; 32]).peer_id());
+        let peer_b = peer_id_string(Identity::from_seed([24; 32]).peer_id());
+        assert!(
+            parse_tun_peer_routes(
+                &format!("{peer_a}=10.240.0.2,{peer_b}=10.240.0.2"),
+                Ipv4Addr::new(10, 240, 0, 1),
+                24,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_tun_peer_routes(
+                &format!("{peer_a}=10.240.1.2"),
+                Ipv4Addr::new(10, 240, 0, 1),
+                24,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_tun_peer_routes(
+                &format!("{peer_a}=10.240.0.255"),
+                Ipv4Addr::new(10, 240, 0, 1),
+                24,
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
