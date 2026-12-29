@@ -61,10 +61,14 @@ The same sessions carried a TCP echo across the paired Linux TUN devices. Peer A
 
 The first live relay attempt exposed a race where the first peer could send its initial Noise frame before the second peer joined. The relay now waits for both peer registrations before acknowledging either bind. A dedicated unit test covers that readiness behavior, and the three-node run passed after the fix.
 
+## Multi-peer TUN proof
+
+Four OrbStack containers ran on `weave-multipath-proof`, an internal bridge network at `172.31.252.0/24`: peer A at `.2`, peer B at `.3`, peer C at `.5`, and relay at `.4`. The network had no default route. The peer containers had only `CAP_NET_ADMIN` and `CAP_MKNOD` (`CapEff=0x08001000`); the relay had no added capabilities. Each peer used a distinct Ed25519 seed and TLS identity. The relay used a dedicated test root CA and a separately signed server certificate. An earlier self-signed CA-as-leaf certificate was rejected by rustls with `CaUsedAsEndEntity`; replacing it with the separate root and leaf made the authenticated sessions succeed.
+
+Peer A configured routes for B at `10.240.0.2` and C at `10.240.0.3`; B and C each configured A at `10.240.0.1`. Status reported two active authenticated QUIC relay sessions on A, one on B and one on C, all with `kex=X25519MLKEM768 evidence=provider-restricted`. A TCP client sent an 18-byte test message to B's TUN address and received an exact echo (`ack=matched`), then repeated the exchange through C's TUN address with the same result. The relay forwarded opaque Noise-encrypted peer traffic. This verifies destination-based selection across two active paired peers, address validation and bidirectional TUN delivery without a default route or public traffic.
+
 ## Remaining gaps
 
-- The multi-peer TUN route selector is covered by unit tests, but a live multi-peer packet proof has not yet been run. The earlier isolated TUN proof exercised a single peer route.
-- A follow-up three-peer OrbStack attempt did not reach packet exchange. The temporary relay certificate was rejected with `CaUsedAsEndEntity`, so no multi-peer live result is claimed.
 - TUN peer routes are manually configured and IPv4-only; automatic address assignment and IPv6 routing are not implemented.
 - Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
 - Managed relay enrollment, credential issuance/revocation, persistence, and production lifecycle controls are not implemented. Self-hosting has no Freeborn account or credential dependency; the optional token is operator supplied.
