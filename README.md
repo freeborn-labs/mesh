@@ -1,39 +1,34 @@
-# Freeborn Core
+# Freeborn Mesh
 
-Freeborn Core is the Rust foundation for Freeborn's private mesh. This repository is at an early proof stage.
+Early development. This repository is not usable as a product and has no production service.
 
-## Current goal
+The Rust workspace separates the reusable `weave-*` protocol crates from the `mesh-*` product crates. Current code includes binary frame parsing, Noise IK/XX handshakes, QUIC datagram and TLS/TCP frame transports, a TUN packet loop, an in-memory relay, and local Unix-socket IPC. End-to-end pairing and deployment remain incomplete.
 
-The first proof runs two local `mesh-proto` processes. It sends a text message and file, constrains TLS to the hybrid `X25519MLKEM768` group, and refuses a peer that offers only classical key exchange. It does not use public discovery or relays.
+## Workspace
 
-See [RESULT.md](RESULT.md) for the observed implementation and verification status. Claims there describe what has actually been run.
+- `weave-crypto`: Noise handshakes, Ed25519/X25519 identities, key cleanup.
+- `weave-proto`: 12-byte header, postcard control messages, bounded parsing.
+- `weave-transport`: QUIC primary and TLS 1.3 TCP fallback.
+- `weave-tun`: Linux TUN device and encrypted packet routing.
+- `weave-relay`: RAM-only ephemeral-slot forwarding.
+- `mesh-daemon`: local Unix-socket service.
+- `mesh-cli`: `freeborn-mesh` client for the daemon.
 
-## Development
+## Build and checks
 
-Install a current stable Rust toolchain with Cargo. Build and run the checks from the repository root:
+Requires Rust 1.91 or newer.
 
 ```sh
-cargo fmt --check
+cargo fmt --all -- --check
+cargo check --workspace
 cargo test --workspace
+cargo clippy --workspace -- -D warnings
 ```
 
-Run the listener and sender in separate terminals:
+See [RESULT.md](RESULT.md) for observed checks and remaining integration gaps. The standalone desktop prototype is under `apps/mesh-gui` and is not part of the seven-crate workspace.
 
-```sh
-cargo run -- listen /tmp/freeborn-peer.addr /tmp/freeborn-received.bin
-cargo run -- send /tmp/freeborn-peer.addr ./path/to/file
-```
+## Contributing and security
 
-To check rejection, start another listener and run `cargo run -- classical-probe /tmp/freeborn-peer.addr` in a second terminal. The demonstration uses a local loopback socket.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing. Report security issues as described in [SECURITY.md](SECURITY.md).
 
-## Project status
-
-This is experimental software. The initial proof is for local development and is not a production security assessment.
-
-## Contributing
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Please report security issues privately as described in [SECURITY.md](SECURITY.md).
-
-This project is licensed under the GNU Affero General Public License, version 3 or later. See [LICENSE](LICENSE) and [LICENSE-EXCEPTIONS.md](LICENSE-EXCEPTIONS.md).
-
-The Freeborn name and logo are not licensed under the AGPL.
+The workspace is licensed under AGPL-3.0-or-later, with the additional permission in [LICENSE-EXCEPTIONS.md](LICENSE-EXCEPTIONS.md). The Freeborn name and logo are not licensed under the AGPL.

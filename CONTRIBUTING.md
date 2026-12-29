@@ -1,16 +1,18 @@
 # Contributing
 
-Thanks for helping with Freeborn Core. Keep changes focused and explain their effect on the mesh protocol, security properties, or build process.
+Thanks for helping with Freeborn Mesh and Weave. Keep changes focused and explain their effect on the protocol, security properties, or build process.
 
 ## Before a pull request
 
 - Search existing issues and pull requests for related work.
 - Keep the change small enough to review.
-- Run `cargo fmt --check` and `cargo test --workspace` when the workspace supports them.
+- Run `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo test --workspace`, and `cargo clippy --workspace -- -D warnings`.
 - Describe the behavior tested and include relevant command output or logs with secrets removed.
 - Call out changes to protocol negotiation, cryptographic dependencies, wire formats, or security assumptions.
 
 Use conventional commit subjects such as `feat(mesh): reject classical-only peers` or `docs: explain local proof`. Do not add co-author trailers unless the named person actually contributed and has authorized the attribution.
+
+Contributions are licensed under AGPL-3.0-or-later.
 
 ## Pull requests
 
