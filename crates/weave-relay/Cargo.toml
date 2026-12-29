@@ -13,6 +13,14 @@ name = "weave-relay"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+rustls.workspace = true
+rustls-pemfile = "2"
+subtle.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 weave-proto.workspace = true
+weave-transport.workspace = true
+
+[dev-dependencies]
+weave-crypto.workspace = true

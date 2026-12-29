@@ -1771,6 +1771,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tracing",
+ "weave-crypto",
  "weave-proto",
  "weave-transport",
 ]
