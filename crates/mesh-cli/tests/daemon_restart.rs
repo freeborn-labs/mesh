@@ -110,18 +110,14 @@ fn cli_state_survives_daemon_restart() -> std::io::Result<()> {
     assert!(String::from_utf8_lossy(&first.stdout).contains("mode=direct"));
     assert!(run_cli(&socket, &["pair", peer_id])?.status.success());
     let relay = run_cli(&socket, &["relay", "on"])?;
-    assert!(
-        relay.status.success(),
-        "relay command failed: {} {}",
-        String::from_utf8_lossy(&relay.stdout),
-        String::from_utf8_lossy(&relay.stderr)
-    );
+    assert!(!relay.status.success());
+    assert!(String::from_utf8_lossy(&relay.stdout).contains("preference unchanged"));
     stop_daemon(&mut daemon)?;
 
     let mut daemon = start_daemon(&binary, &socket, &state)?;
     let restored = wait_for_cli(&socket, &mut daemon)?;
     let restored = String::from_utf8_lossy(&restored.stdout);
-    assert!(restored.contains("mode=direct; relay_preference=on"));
+    assert!(restored.contains("mode=direct; relay_preference=off"));
     assert!(restored.contains("paired_peers=1"));
     assert!(run_cli(&socket, &["relay", "off"])?.status.success());
     let direct = run_cli(&socket, &["status"])?;

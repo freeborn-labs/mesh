@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 rustls.workspace = true
 rustls-pemfile = "2"
 serde.workspace = true
@@ -20,3 +21,4 @@ tracing.workspace = true
 weave-crypto.workspace = true
 weave-proto.workspace = true
 weave-transport.workspace = true
+weave-tun.workspace = true

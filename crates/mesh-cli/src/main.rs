@@ -25,13 +25,19 @@ enum Command {
     Pair { peer_id: String },
     /// Set the local relay preference; daemon traffic stays direct.
     Relay { mode: RelayMode },
-    /// Send one encrypted text message to an explicitly paired private peer.
+    /// Send encrypted text through the selected direct or relay path.
     Send {
         peer_id: String,
-        address: SocketAddr,
-        server_name: String,
-        peer_certificate: PathBuf,
         message: String,
+        /// Direct peer address; required when relay preference is off.
+        #[arg(long)]
+        address: Option<SocketAddr>,
+        /// TLS name for the direct peer.
+        #[arg(long)]
+        server_name: Option<String>,
+        /// Pinned peer certificate for the direct connection.
+        #[arg(long)]
+        peer_certificate: Option<PathBuf>,
     },
 }
 
@@ -50,9 +56,9 @@ struct Request<'a> {
 #[derive(Serialize)]
 struct SendRequest<'a> {
     peer_id: &'a str,
-    address: SocketAddr,
-    server_name: &'a str,
-    peer_certificate_pem: String,
+    address: Option<SocketAddr>,
+    server_name: Option<&'a str>,
+    peer_certificate_pem: Option<String>,
     message: &'a str,
 }
 
@@ -77,16 +83,19 @@ async fn main() -> Result<()> {
         ),
         Command::Send {
             peer_id,
+            message,
             address,
             server_name,
             peer_certificate,
-            message,
         } => {
-            let peer_certificate_pem = tokio::fs::read_to_string(peer_certificate).await?;
+            let peer_certificate_pem = match peer_certificate {
+                Some(path) => Some(tokio::fs::read_to_string(path).await?),
+                None => None,
+            };
             let request = SendRequest {
                 peer_id,
                 address: *address,
-                server_name,
+                server_name: server_name.as_deref(),
                 peer_certificate_pem,
                 message,
             };

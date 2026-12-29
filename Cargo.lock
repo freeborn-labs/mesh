@@ -906,6 +906,7 @@ name = "mesh-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -915,6 +916,7 @@ dependencies = [
  "weave-crypto",
  "weave-proto",
  "weave-transport",
+ "weave-tun",
 ]
 
 [[package]]

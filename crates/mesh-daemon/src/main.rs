@@ -1,27 +1,28 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufReader, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UnixListener, UnixStream},
-    sync::Mutex,
+    sync::{Mutex, mpsc, oneshot, watch},
 };
 use weave_crypto::Identity;
 use weave_proto::PeerId;
 use weave_transport::{
     PeerSession, QuicTransport, TlsTcpTransport, Transport, TransportKind, happy_eyeballs,
 };
+use weave_tun::{TunDevice, create_device};
 
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_STATE_BYTES: u64 = 64 * 1024;
@@ -49,6 +50,7 @@ struct State {
 struct SessionStatus {
     peer_id: String,
     transport: String,
+    route: String,
     key_exchange: String,
     key_exchange_evidence: String,
 }
@@ -66,6 +68,26 @@ struct NetworkRuntime {
     quic_listener: Option<Arc<QuicTransport>>,
     listen_address: SocketAddr,
     active_sessions: Arc<AtomicUsize>,
+    relay: Option<Arc<RelayRuntime>>,
+    relay_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
+    relay_workers: Mutex<HashMap<String, watch::Sender<bool>>>,
+    last_session: Arc<Mutex<Option<SessionStatus>>>,
+    tun: Option<Arc<TunDevice>>,
+    tun_dispatcher_started: AtomicBool,
+}
+
+struct RelayRuntime {
+    address: SocketAddr,
+    client: QuicTransport,
+    token: Option<Vec<u8>>,
+}
+
+enum SessionCommand {
+    Text {
+        message: String,
+        response: oneshot::Sender<std::result::Result<String, String>>,
+    },
+    Packet(Vec<u8>),
 }
 
 struct ActiveSession(Arc<AtomicUsize>);
@@ -86,9 +108,9 @@ impl Drop for ActiveSession {
 #[derive(Deserialize)]
 struct SendRequest {
     peer_id: String,
-    address: SocketAddr,
-    server_name: String,
-    peer_certificate_pem: String,
+    address: Option<SocketAddr>,
+    server_name: Option<String>,
+    peer_certificate_pem: Option<String>,
     message: String,
 }
 
@@ -166,45 +188,57 @@ async fn dispatch_with_network(
     }
     let mut state = state.lock().await;
     match request.command.as_str() {
-        "status" if request.value.is_none() => Response {
-            ok: true,
-            message: format!(
-                "daemon_ready; local_peer={}; mode=direct; relay_preference={}; paired_peers={}; listener={}; sessions_active={}; transport_session={}",
-                network.as_ref().map_or_else(
-                    || "unconfigured".into(),
-                    |network| peer_id_string(network.identity.peer_id())
-                ),
-                if state.relay_enabled { "on" } else { "off" },
-                state.paired_peers.len(),
-                network.as_ref().map_or_else(
-                    || "disabled".into(),
-                    |network| {
-                        format!(
-                            "{}:{}",
-                            if network.quic_listener.is_some() {
-                                "tls-tcp+quic"
-                            } else {
-                                "tls-tcp"
-                            },
-                            network.listen_address
+        "status" if request.value.is_none() => {
+            let last_session = match network.as_ref() {
+                Some(network) => network.last_session.lock().await.clone(),
+                None => state.last_session.clone(),
+            };
+            Response {
+                ok: true,
+                message: format!(
+                    "daemon_ready; local_peer={}; mode={}; relay_preference={}; paired_peers={}; listener={}; sessions_active={}; transport_session={}",
+                    network.as_ref().map_or_else(
+                        || "unconfigured".into(),
+                        |network| peer_id_string(network.identity.peer_id())
+                    ),
+                    if state.relay_enabled {
+                        "relay"
+                    } else {
+                        "direct"
+                    },
+                    if state.relay_enabled { "on" } else { "off" },
+                    state.paired_peers.len(),
+                    network.as_ref().map_or_else(
+                        || "disabled".into(),
+                        |network| {
+                            format!(
+                                "{}:{}",
+                                if network.quic_listener.is_some() {
+                                    "tls-tcp+quic"
+                                } else {
+                                    "tls-tcp"
+                                },
+                                network.listen_address
+                            )
+                        }
+                    ),
+                    network
+                        .as_ref()
+                        .map_or(0, |network| network.active_sessions.load(Ordering::Relaxed)),
+                    last_session.as_ref().map_or_else(
+                        || "not_started".into(),
+                        |session| format!(
+                            "authenticated peer={} transport={} route={} kex={} evidence={}",
+                            session.peer_id,
+                            session.transport,
+                            session.route,
+                            session.key_exchange,
+                            session.key_exchange_evidence
                         )
-                    }
-                ),
-                network
-                    .as_ref()
-                    .map_or(0, |network| network.active_sessions.load(Ordering::Relaxed)),
-                state.last_session.as_ref().map_or_else(
-                    || "not_started".into(),
-                    |session| format!(
-                        "authenticated peer={} transport={} kex={} evidence={}",
-                        session.peer_id,
-                        session.transport,
-                        session.key_exchange,
-                        session.key_exchange_evidence
                     )
-                )
-            ),
-        },
+                ),
+            }
+        }
         "pair" => {
             match request.value.as_deref().and_then(normalize_peer_id) {
                 Some(peer_id) => {
@@ -214,6 +248,13 @@ async fn dispatch_with_network(
                         return error("could not safely save Mesh state");
                     }
                     *state = updated;
+                    if state.relay_enabled
+                        && let Some(network) = network.as_ref()
+                        && let Err(start_error) =
+                            start_relay_workers(network, state.paired_peers.clone()).await
+                    {
+                        return error(&format!("could not start relay session: {start_error}"));
+                    }
                     Response {
                     ok: true,
                     message: "peer added to the local pairing allowlist; transport_session=not_started".into(),
@@ -222,35 +263,50 @@ async fn dispatch_with_network(
                 None => error("pair requires a 64-character hexadecimal PeerId"),
             }
         }
-        "relay" => {
-            match request.value.as_deref() {
-                Some("on") => {
-                    let mut updated = state.clone();
-                    updated.relay_enabled = true;
-                    if persist_state(path, &updated).is_err() {
-                        return error("could not safely save Mesh state");
+        "relay" => match request.value.as_deref() {
+            Some("on") => {
+                let Some(network) = network.as_ref() else {
+                    return error(
+                        "relay mode requires a configured Mesh network; preference unchanged",
+                    );
+                };
+                if network.relay.is_none() {
+                    return error(
+                        "relay mode requires configured operator relay details; preference unchanged",
+                    );
+                }
+                let mut updated = state.clone();
+                updated.relay_enabled = true;
+                if persist_state(path, &updated).is_err() {
+                    return error("could not safely save Mesh state");
+                }
+                let paired_peers = updated.paired_peers.clone();
+                *state = updated;
+                if let Err(start_error) = start_relay_workers(network, paired_peers).await {
+                    return error(&format!("could not start relay sessions: {start_error}"));
+                }
+                Response {
+                        ok: true,
+                        message: "relay preference enabled; direct transport disabled for outgoing sends; awaiting authenticated relay sessions".into(),
                     }
-                    *state = updated;
-                    Response {
-                    ok: true,
-                    message: "relay preference enabled; data_mode=direct; transport_session=not_started".into(),
-                }
-                }
-                Some("off") => {
-                    let mut updated = state.clone();
-                    updated.relay_enabled = false;
-                    if persist_state(path, &updated).is_err() {
-                        return error("could not safely save Mesh state");
-                    }
-                    *state = updated;
-                    Response {
-                    ok: true,
-                    message: "relay preference disabled; data_mode=direct; transport_session=not_started".into(),
-                }
-                }
-                _ => error("relay requires on or off"),
             }
-        }
+            Some("off") => {
+                let mut updated = state.clone();
+                updated.relay_enabled = false;
+                if persist_state(path, &updated).is_err() {
+                    return error("could not safely save Mesh state");
+                }
+                *state = updated;
+                if let Some(network) = network.as_ref() {
+                    stop_relay_workers(network).await;
+                }
+                Response {
+                    ok: true,
+                    message: "relay preference disabled; direct mode selected".into(),
+                }
+            }
+            _ => error("relay requires on or off"),
+        },
         _ => error("unsupported or invalid command"),
     }
 }
@@ -273,21 +329,70 @@ async fn dispatch_send(
     let Some(peer_id_text) = normalize_peer_id(&request.peer_id) else {
         return error("send requires a valid paired PeerId");
     };
-    if !is_private_or_local(request.address.ip()) {
+    let (relay_enabled, paired) = {
+        let state = state.lock().await;
+        (
+            state.relay_enabled,
+            state.paired_peers.contains(&peer_id_text),
+        )
+    };
+    if !paired {
+        return error("peer is not in the local pairing allowlist");
+    }
+    if request.message.is_empty() || request.message.len() > 1_900 {
+        return error("send message is invalid or too large");
+    }
+    if relay_enabled {
+        if request.address.is_some()
+            || request.server_name.is_some()
+            || request.peer_certificate_pem.is_some()
+        {
+            return error("relay mode rejects direct peer address and certificate fields");
+        }
+        let sender = network
+            .relay_sessions
+            .lock()
+            .await
+            .get(&peer_id_text)
+            .cloned();
+        let Some(sender) = sender else {
+            return error("authenticated relay session is not ready; direct fallback was refused");
+        };
+        let (response_sender, response_receiver) = oneshot::channel();
+        if sender
+            .send(SessionCommand::Text {
+                message: request.message,
+                response: response_sender,
+            })
+            .await
+            .is_err()
+        {
+            return error("authenticated relay session closed; direct fallback was refused");
+        }
+        return match tokio::time::timeout(Duration::from_secs(12), response_receiver).await {
+            Ok(Ok(Ok(message))) => Response { ok: true, message },
+            Ok(Ok(Err(message))) => error(&message),
+            Ok(Err(_)) => error("authenticated relay session closed; direct fallback was refused"),
+            Err(_) => error("relay send timed out; direct fallback was refused"),
+        };
+    }
+    let Some(address) = request.address else {
+        return error("direct mode requires a peer address");
+    };
+    let Some(server_name) = request.server_name else {
+        return error("direct mode requires a peer TLS name");
+    };
+    let Some(peer_certificate_pem) = request.peer_certificate_pem else {
+        return error("direct mode requires a pinned peer certificate");
+    };
+    if !is_private_or_local(address.ip()) {
         return error("public peer addresses are disabled");
     }
-    if request.address.port() != 443 {
+    if address.port() != 443 {
         return error("peer transport must use port 443");
     }
-    if request.server_name.is_empty()
-        || request.server_name.len() > 253
-        || request.message.is_empty()
-        || request.message.len() > 1_900
-    {
-        return error("send message or server name is invalid or too large");
-    }
-    if !state.lock().await.paired_peers.contains(&peer_id_text) {
-        return error("peer is not in the local pairing allowlist");
+    if server_name.is_empty() || server_name.len() > 253 {
+        return error("direct peer TLS name is invalid");
     }
     let expected_peer = match parse_peer_id(&peer_id_text) {
         Some(peer_id) => peer_id,
@@ -295,7 +400,7 @@ async fn dispatch_send(
     };
     let mut roots = rustls::RootCertStore::empty();
     let certificates =
-        match rustls_pemfile::certs(&mut BufReader::new(request.peer_certificate_pem.as_bytes()))
+        match rustls_pemfile::certs(&mut BufReader::new(peer_certificate_pem.as_bytes()))
             .collect::<std::result::Result<Vec<_>, _>>()
         {
             Ok(certificates) if !certificates.is_empty() => certificates,
@@ -306,7 +411,6 @@ async fn dispatch_send(
             return error("peer certificate is invalid");
         }
     }
-    let server_name = request.server_name;
     let quic = match QuicTransport::client(
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         roots.clone(),
@@ -321,7 +425,7 @@ async fn dispatch_send(
     };
     let link = match tokio::time::timeout(
         Duration::from_secs(10),
-        happy_eyeballs(&quic, &tcp, request.address, Duration::from_millis(350)),
+        happy_eyeballs(&quic, &tcp, address, Duration::from_millis(350)),
     )
     .await
     {
@@ -331,7 +435,7 @@ async fn dispatch_send(
         }
         Err(_) => return error("peer transport connection timed out"),
     };
-    let mut session = match PeerSession::initiate(link, &network.identity, expected_peer).await {
+    let session = match PeerSession::initiate(link, &network.identity, expected_peer).await {
         Ok(session) => session,
         Err(auth_error) => {
             return error(&format!("peer authentication failed: {auth_error}"));
@@ -341,9 +445,10 @@ async fn dispatch_send(
         return error("peer transport did not establish the required hybrid group");
     };
     let _active_session = ActiveSession::begin(&network.active_sessions);
-    state.lock().await.last_session = Some(SessionStatus {
+    *network.last_session.lock().await = Some(SessionStatus {
         peer_id: peer_id_text.clone(),
         transport: transport_name(session.transport_kind()).into(),
+        route: "direct".into(),
         key_exchange: key_exchange.into(),
         key_exchange_evidence: evidence.into(),
     });
@@ -382,12 +487,398 @@ async fn dispatch_send(
     }
 }
 
+const RELAY_TEXT_MAGIC: &[u8] = b"weave-text-v2\0";
+
+enum RelayTextPacket {
+    Request { id: u64, message: String },
+    Ack { id: u64 },
+}
+
+fn encode_relay_request(id: u64, message: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(RELAY_TEXT_MAGIC.len() + 9 + message.len());
+    payload.extend_from_slice(RELAY_TEXT_MAGIC);
+    payload.push(1);
+    payload.extend_from_slice(&id.to_be_bytes());
+    payload.extend_from_slice(message.as_bytes());
+    payload
+}
+
+fn encode_relay_ack(id: u64) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(RELAY_TEXT_MAGIC.len() + 9);
+    payload.extend_from_slice(RELAY_TEXT_MAGIC);
+    payload.push(2);
+    payload.extend_from_slice(&id.to_be_bytes());
+    payload
+}
+
+fn decode_relay_text(payload: &[u8]) -> Option<RelayTextPacket> {
+    if !payload.starts_with(RELAY_TEXT_MAGIC) {
+        return None;
+    }
+    let offset = RELAY_TEXT_MAGIC.len();
+    if payload.len() < offset + 9 {
+        return None;
+    }
+    let id = u64::from_be_bytes(payload[offset + 1..offset + 9].try_into().ok()?);
+    match payload[offset] {
+        1 => Some(RelayTextPacket::Request {
+            id,
+            message: std::str::from_utf8(&payload[offset + 9..]).ok()?.to_owned(),
+        }),
+        2 if payload.len() == offset + 9 => Some(RelayTextPacket::Ack { id }),
+        _ => None,
+    }
+}
+
+async fn start_relay_workers(
+    network: &Arc<NetworkRuntime>,
+    paired_peers: HashSet<String>,
+) -> Result<()> {
+    let relay = network
+        .relay
+        .as_ref()
+        .context("operator relay configuration is missing")?
+        .clone();
+    if let Some(device) = network.tun.as_ref()
+        && network
+            .tun_dispatcher_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        tokio::spawn(run_tun_dispatcher(
+            Arc::clone(device),
+            Arc::clone(&network.relay_sessions),
+        ));
+    }
+    let local_peer = network.identity.peer_id();
+    let mut workers = network.relay_workers.lock().await;
+    for peer_text in paired_peers {
+        if workers.contains_key(&peer_text) {
+            continue;
+        }
+        let Some(peer_id) = parse_peer_id(&peer_text) else {
+            continue;
+        };
+        let (stop_sender, stop_receiver) = watch::channel(false);
+        workers.insert(peer_text.clone(), stop_sender);
+        tokio::spawn(run_relay_worker(RelayWorker {
+            peer_text,
+            local_peer,
+            remote_peer: peer_id,
+            identity: Arc::clone(&network.identity),
+            relay: relay.clone(),
+            sessions: Arc::clone(&network.relay_sessions),
+            active_sessions: Arc::clone(&network.active_sessions),
+            last_session: Arc::clone(&network.last_session),
+            tun: network.tun.clone(),
+            stop: stop_receiver,
+        }));
+    }
+    Ok(())
+}
+
+async fn stop_relay_workers(network: &NetworkRuntime) {
+    let workers = std::mem::take(&mut *network.relay_workers.lock().await);
+    for stop in workers.into_values() {
+        let _ = stop.send(true);
+    }
+    network.relay_sessions.lock().await.clear();
+}
+
+struct RelayWorker {
+    peer_text: String,
+    local_peer: PeerId,
+    remote_peer: PeerId,
+    identity: Arc<Identity>,
+    relay: Arc<RelayRuntime>,
+    sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
+    active_sessions: Arc<AtomicUsize>,
+    last_session: Arc<Mutex<Option<SessionStatus>>>,
+    tun: Option<Arc<TunDevice>>,
+    stop: watch::Receiver<bool>,
+}
+
+async fn run_relay_worker(worker: RelayWorker) {
+    let RelayWorker {
+        peer_text,
+        local_peer,
+        remote_peer,
+        identity,
+        relay,
+        sessions,
+        active_sessions,
+        last_session,
+        tun,
+        mut stop,
+    } = worker;
+    let slot = relay_slot(local_peer, remote_peer);
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let attempt = async {
+            let link = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay
+                    .client
+                    .connect_relay(relay.address, slot, relay.token.as_deref()),
+            )
+            .await
+            .context("relay connection timed out")??;
+            let session = if local_peer.0 < remote_peer.0 {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    PeerSession::initiate(link, &identity, remote_peer),
+                )
+                .await
+                .context("relay identity handshake timed out")??
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    PeerSession::accept(link, &identity, Some(remote_peer)),
+                )
+                .await
+                .context("relay identity handshake timed out")??
+            };
+            run_relay_session(
+                session,
+                peer_text.clone(),
+                sessions.clone(),
+                active_sessions.clone(),
+                last_session.clone(),
+                tun.clone(),
+                stop.clone(),
+            )
+            .await;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        sessions.lock().await.remove(&peer_text);
+        if let Err(error) = attempt {
+            tracing::debug!(error = %error, "relay peer session ended");
+        }
+        if *stop.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = stop.changed() => if changed.is_err() || *stop.borrow() { break; },
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+    }
+}
+
+async fn run_relay_session(
+    session: PeerSession,
+    peer_text: String,
+    sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
+    active_sessions: Arc<AtomicUsize>,
+    last_session: Arc<Mutex<Option<SessionStatus>>>,
+    tun: Option<Arc<TunDevice>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let Some((key_exchange, evidence)) = session_key_exchange(&session) else {
+        return;
+    };
+    *last_session.lock().await = Some(SessionStatus {
+        peer_id: peer_text.clone(),
+        transport: "quic".into(),
+        route: "relay".into(),
+        key_exchange: key_exchange.into(),
+        key_exchange_evidence: evidence.into(),
+    });
+    let _active = ActiveSession::begin(&active_sessions);
+    let session = Arc::new(session);
+    let (incoming_sender, mut incoming) = mpsc::channel::<std::result::Result<Vec<u8>, String>>(32);
+    let receive_session = Arc::clone(&session);
+    let receiver = tokio::spawn(async move {
+        loop {
+            let result = receive_session
+                .receive_any()
+                .await
+                .map_err(|error| error.to_string());
+            let closed = result.is_err();
+            if incoming_sender.send(result).await.is_err() || closed {
+                break;
+            }
+        }
+    });
+    let (commands, mut command_receiver) = mpsc::channel(8);
+    sessions.lock().await.insert(peer_text.clone(), commands);
+    let mut sequence = 0_u64;
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() { break; }
+            }
+            command = command_receiver.recv() => match command {
+                Some(SessionCommand::Text { message, response }) => {
+                    sequence = sequence.wrapping_add(1);
+                    let result = run_relay_text_send(&session, &mut incoming, tun.as_ref(), sequence, &message).await;
+                    let _ = response.send(result);
+                }
+                Some(SessionCommand::Packet(packet)) => {
+                    if let Err(error) = session.send_packet(&packet).await {
+                        tracing::debug!(error = %error, "could not send encrypted TUN packet");
+                        break;
+                    }
+                }
+                None => break,
+            },
+            message = incoming.recv() => match message {
+                Some(Ok(message)) => {
+                    if tun.as_ref().is_some_and(|_| looks_like_ip_packet(&message)) {
+                        if let Some(device) = tun.as_ref()
+                            && let Err(error) = device.send(&message).await
+                        {
+                            tracing::debug!(error = %error, "could not inject peer TUN packet");
+                            break;
+                        }
+                    } else if let Err(error) = handle_relay_message(&session, &message).await {
+                        tracing::debug!(error = %error, "invalid relay peer message");
+                        break;
+                    }
+                }
+                Some(Err(error)) => {
+                    tracing::debug!(error = %error, "relay peer connection lost");
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    receiver.abort();
+    sessions.lock().await.remove(&peer_text);
+}
+
+async fn handle_relay_message(session: &PeerSession, payload: &[u8]) -> Result<()> {
+    match decode_relay_text(payload) {
+        Some(RelayTextPacket::Request { id, message }) if !message.is_empty() => {
+            tracing::info!(
+                text_bytes = message.len(),
+                "authenticated relay text received"
+            );
+            session.send(&encode_relay_ack(id)).await?;
+            Ok(())
+        }
+        Some(RelayTextPacket::Ack { .. }) => Ok(()),
+        _ => anyhow::bail!("invalid relay application frame"),
+    }
+}
+
+async fn run_relay_text_send(
+    session: &PeerSession,
+    incoming: &mut mpsc::Receiver<std::result::Result<Vec<u8>, String>>,
+    tun: Option<&Arc<TunDevice>>,
+    id: u64,
+    message: &str,
+) -> std::result::Result<String, String> {
+    session
+        .send(&encode_relay_request(id, message))
+        .await
+        .map_err(|error| format!("encrypted relay send failed: {error}"))?;
+    loop {
+        let payload = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
+            .await
+            .map_err(|_| "relay acknowledgement timed out; no direct fallback occurred".to_owned())?
+            .ok_or_else(|| "relay session closed; no direct fallback occurred".to_owned())?
+            .map_err(|error| {
+                format!("relay session failed: {error}; no direct fallback occurred")
+            })?;
+        if tun.is_some() && looks_like_ip_packet(&payload) {
+            if let Some(device) = tun {
+                device
+                    .send(&payload)
+                    .await
+                    .map_err(|error| format!("could not inject peer TUN packet: {error}"))?;
+            }
+            continue;
+        }
+        match decode_relay_text(&payload) {
+            Some(RelayTextPacket::Ack { id: acknowledged }) if acknowledged == id => {
+                return Ok(
+                    "authenticated peer session route=relay transport=quic kex=X25519MLKEM768 ack=received"
+                        .to_owned(),
+                );
+            }
+            Some(RelayTextPacket::Request { id, message }) if !message.is_empty() => {
+                session
+                    .send(&encode_relay_ack(id))
+                    .await
+                    .map_err(|error| format!("could not answer relay peer request: {error}"))?;
+            }
+            _ => return Err("relay peer returned an invalid application message".into()),
+        }
+    }
+}
+
+fn looks_like_ip_packet(packet: &[u8]) -> bool {
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            let header_len = usize::from(packet[0] & 0x0f) * 4;
+            let packet_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            (20..=packet.len()).contains(&header_len) && packet_len == packet.len()
+        }
+        Some(6) if packet.len() >= 40 => {
+            let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            payload_len + 40 == packet.len()
+        }
+        _ => false,
+    }
+}
+
+async fn run_tun_dispatcher(
+    device: Arc<TunDevice>,
+    sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
+) {
+    let mut packet = vec![0; 1_400];
+    loop {
+        let size = match device.recv(&mut packet).await {
+            Ok(size) => size,
+            Err(error) => {
+                tracing::warn!(error = %error, "TUN device read failed");
+                break;
+            }
+        };
+        let senders: Vec<_> = sessions.lock().await.values().cloned().collect();
+        let [sender] = senders.as_slice() else {
+            if !senders.is_empty() {
+                tracing::warn!(
+                    paired_sessions = senders.len(),
+                    "TUN packet has no configured peer route; packet dropped"
+                );
+            }
+            continue;
+        };
+        let packet = packet[..size].to_vec();
+        let _ = sender.try_send(SessionCommand::Packet(packet));
+    }
+}
+
+fn relay_slot(left: PeerId, right: PeerId) -> [u8; 8] {
+    let (first, second) = if left.0 <= right.0 {
+        (&left.0, &right.0)
+    } else {
+        (&right.0, &left.0)
+    };
+    let mut peers = [0; 64];
+    peers[..32].copy_from_slice(first);
+    peers[32..].copy_from_slice(second);
+    let digest = blake3::hash(&peers);
+    let mut slot = [0; 8];
+    slot.copy_from_slice(&digest.as_bytes()[..8]);
+    slot
+}
+
 async fn handle_incoming_link(
     link: Box<dyn weave_transport::Link>,
     network: Arc<NetworkRuntime>,
     state: Arc<Mutex<State>>,
 ) {
-    let mut session = match tokio::time::timeout(
+    if state.lock().await.relay_enabled {
+        tracing::debug!("direct incoming peer session refused while relay mode is enabled");
+        return;
+    }
+    let session = match tokio::time::timeout(
         Duration::from_secs(10),
         PeerSession::accept(link, &network.identity, None),
     )
@@ -412,9 +903,10 @@ async fn handle_incoming_link(
         return;
     };
     let _active_session = ActiveSession::begin(&network.active_sessions);
-    state.lock().await.last_session = Some(SessionStatus {
+    *network.last_session.lock().await = Some(SessionStatus {
         peer_id: peer_id_text.clone(),
         transport: transport_name(session.transport_kind()).into(),
+        route: "direct".into(),
         key_exchange: key_exchange.into(),
         key_exchange_evidence: evidence.into(),
     });
@@ -582,12 +1074,99 @@ async fn load_network_runtime() -> Result<Option<Arc<NetworkRuntime>>> {
         None
     };
     let listener = TlsTcpTransport::server(tcp_listener, certificates, key)?;
+    let relay = load_relay_runtime()?;
+    let tun = load_tun_device()?;
     Ok(Some(Arc::new(NetworkRuntime {
         identity,
         listener: Arc::new(listener),
         quic_listener,
         listen_address,
         active_sessions: Arc::new(AtomicUsize::new(0)),
+        relay,
+        relay_sessions: Arc::new(Mutex::new(HashMap::new())),
+        relay_workers: Mutex::new(HashMap::new()),
+        last_session: Arc::new(Mutex::new(None)),
+        tun,
+        tun_dispatcher_started: AtomicBool::new(false),
+    })))
+}
+
+fn load_tun_device() -> Result<Option<Arc<TunDevice>>> {
+    let Ok(address) = std::env::var("FREEBORN_MESH_TUN_ADDRESS") else {
+        return Ok(None);
+    };
+    let (address, prefix) = address
+        .split_once('/')
+        .context("FREEBORN_MESH_TUN_ADDRESS must be an IPv4 CIDR")?;
+    let address: std::net::Ipv4Addr = address
+        .parse()
+        .context("invalid FREEBORN_MESH_TUN_ADDRESS IPv4 address")?;
+    let prefix: u8 = prefix
+        .parse()
+        .context("invalid FREEBORN_MESH_TUN_ADDRESS prefix")?;
+    if !(1..=30).contains(&prefix)
+        || address.is_unspecified()
+        || address.is_multicast()
+        || !is_private_or_local(IpAddr::V4(address))
+    {
+        anyhow::bail!("invalid FREEBORN_MESH_TUN_ADDRESS range");
+    }
+    Ok(Some(Arc::new(create_device(
+        "wvtun0",
+        &address.to_string(),
+        prefix,
+        TransportKind::Quic,
+    )?)))
+}
+
+fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
+    let address = std::env::var("FREEBORN_MESH_RELAY_ADDRESS").ok();
+    let name = std::env::var("FREEBORN_MESH_RELAY_SERVER_NAME").ok();
+    let certificate = std::env::var("FREEBORN_MESH_RELAY_CERT").ok();
+    let token = std::env::var("FREEBORN_MESH_RELAY_TOKEN")
+        .ok()
+        .map(String::into_bytes);
+    if address.is_none() {
+        if name.is_some() || certificate.is_some() || token.is_some() {
+            anyhow::bail!(
+                "relay server name, certificate, and token require FREEBORN_MESH_RELAY_ADDRESS"
+            );
+        }
+        return Ok(None);
+    }
+    let address: SocketAddr = address
+        .context("FREEBORN_MESH_RELAY_ADDRESS is required")?
+        .parse()
+        .context("invalid FREEBORN_MESH_RELAY_ADDRESS")?;
+    let name = name.context("FREEBORN_MESH_RELAY_SERVER_NAME is required")?;
+    let certificate = certificate.context("FREEBORN_MESH_RELAY_CERT is required")?;
+    if name.is_empty() || name.len() > 253 {
+        anyhow::bail!("invalid relay TLS server name");
+    }
+    if token.as_ref().is_some_and(|token| token.len() < 32) {
+        anyhow::bail!("FREEBORN_MESH_RELAY_TOKEN must contain at least 32 bytes when set");
+    }
+    let certificate_file = File::open(certificate)?;
+    let certificates = rustls_pemfile::certs(&mut BufReader::new(certificate_file))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if certificates.is_empty() {
+        anyhow::bail!("relay certificate file is empty");
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in certificates {
+        roots
+            .add(certificate)
+            .context("invalid relay certificate")?;
+    }
+    let client = QuicTransport::client(
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+        roots,
+        name,
+    )?;
+    Ok(Some(Arc::new(RelayRuntime {
+        address,
+        client,
+        token,
     })))
 }
 
@@ -849,9 +1428,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let saved_path = state_path();
     let saved_state = load_state(&saved_path)?;
+    let relay_enabled = saved_state.relay_enabled;
+    let paired_peers = saved_state.paired_peers.clone();
     let state = Arc::new(Mutex::new(saved_state));
     let path = Arc::new(saved_path);
     let network = load_network_runtime().await?;
+    if relay_enabled {
+        let network = network
+            .as_ref()
+            .context("saved relay mode requires a configured Mesh network")?;
+        start_relay_workers(network, paired_peers).await?;
+    }
     if let Some(network) = &network {
         tracing::info!(
             peer = %peer_id_string(network.identity.peer_id()),
@@ -949,8 +1536,21 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn relay_tun_classifier_accepts_only_well_sized_ip_packets() {
+        let mut ipv4 = vec![0; 20];
+        ipv4[0] = 0x45;
+        ipv4[2..4].copy_from_slice(&20_u16.to_be_bytes());
+        assert!(looks_like_ip_packet(&ipv4));
+        assert!(!looks_like_ip_packet(
+            b"encrypted text that happens to be long enough"
+        ));
+        ipv4[3] = 19;
+        assert!(!looks_like_ip_packet(&ipv4));
+    }
+
     #[tokio::test]
-    async fn direct_is_default_and_relay_toggle_reports_policy_only() {
+    async fn relay_mode_refuses_without_operator_relay_configuration() {
         let state = Mutex::new(State::default());
         let path = temporary_state_path("mode");
         let direct = dispatch(
@@ -974,8 +1574,8 @@ mod tests {
             &path,
         )
         .await;
-        assert!(relay.ok);
-        assert!(relay.message.contains("transport_session=not_started"));
+        assert!(!relay.ok);
+        assert!(relay.message.contains("preference unchanged"));
 
         let status = dispatch(
             Request {
@@ -986,7 +1586,7 @@ mod tests {
             &path,
         )
         .await;
-        assert!(status.message.contains("mode=direct; relay_preference=on"));
+        assert!(status.message.contains("mode=direct; relay_preference=off"));
         if let Some(parent) = path.parent() {
             let _ = fs::remove_dir_all(parent);
         }

@@ -7,6 +7,8 @@ use weave_crypto::{CryptoError, NoiseSession};
 use weave_proto::{Frame, FrameError, MessageType};
 use weave_transport::{Link, TransportError, TransportKind};
 
+pub use tun_rs::AsyncDevice as TunDevice;
+
 pub const TCP_FALLBACK_MTU: u16 = 1_280;
 pub const QUIC_MTU: u16 = 1_400;
 
