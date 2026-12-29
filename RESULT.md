@@ -21,7 +21,7 @@ On macOS, these passed on 2026-12-29:
 
 `cargo check --workspace --locked` also passed inside OrbStack's Linux `rust:1.91-bookworm` container.
 
-The final workspace test and Clippy runs included uncommitted daemon/CLI persistence and restart-test edits in the shared worktree. Those files remain unstaged for their reviewer; the recorded full-workspace pass therefore reflects the current worktree and is not yet contained in the commits listed by Git.
+The final workspace test and Clippy runs included daemon/CLI persistence and restart-test changes. They were subsequently committed locally as `6145c74` (`Harden Mesh local state and restart handling`); no source changes were made after the passing checks.
 
 The first workspace test attempt caught a mismatch between the restart test's boolean relay arguments and the CLI's `on`/`off` values. The test was corrected, and the full workspace suite passed on rerun.
 
