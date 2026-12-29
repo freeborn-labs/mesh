@@ -4,11 +4,11 @@
 
 The Rust workspace now has seven crates under `crates/`: `weave-proto`, `weave-crypto`, `weave-transport`, `weave-tun`, `weave-relay`, `mesh-daemon`, and `mesh-cli`. The old desktop UI remains under `apps/mesh-gui` outside the workspace.
 
-The protocol crate implements the 12-byte common header, stream length prefix, size limits, packet decoding, and malformed-input rejection. The crypto crate implements Ed25519 peer identities, signed bindings to X25519 static keys, Noise IK/XX, and authenticated encryption. The transport crate configures TLS 1.3 with AWS-LC and only `X25519MLKEM768`. A reusable `PeerSession` authenticates Noise identities and carries encrypted messages over the daemon's QUIC or TLS/TCP listener. The daemon and CLI persist local pairing and mode state and report the most recent authenticated peer session.
+The protocol crate implements the 12-byte common header, stream length prefix, size limits, packet decoding, and malformed-input rejection. The crypto crate implements Ed25519 peer identities, signed bindings to X25519 static keys, Noise IK/XX, and authenticated encryption. The transport crate configures TLS 1.3 with AWS-LC and only `X25519MLKEM768`. A reusable `PeerSession` authenticates Noise identities and carries encrypted messages over the daemon's QUIC or TLS/TCP listener. The daemon and CLI persist local pairing and mode state and report the most recent authenticated peer session. Relay mode uses an operator's QUIC relay and refuses direct endpoint fields or silent direct fallback. A configured TUN interface can send encrypted packets through one active relay peer.
 
 ## Checks
 
-On macOS, the final workspace run passed on 2026-12-29:
+The prior full workspace run passed on 2026-12-29:
 
 - `cargo fmt --all -- --check`
 - `cargo check --workspace --locked --offline`
@@ -17,6 +17,15 @@ On macOS, the final workspace run passed on 2026-12-29:
 - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked --offline`
 - `cargo test --locked -p weave-relay quic_relay_authenticates -- --nocapture` — passed inside an OrbStack Linux container.
 - The ignored Linux TUN smoke test passed inside an ephemeral OrbStack container with all capabilities dropped, then only `NET_ADMIN` and `MKNOD` added.
+
+The latest workspace checks after relay/TUN integration passed:
+
+- `cargo fmt --all -- --check`
+- `cargo check --workspace --locked --offline`
+- `cargo test --workspace --locked --offline` — 29 tests passed, including relay bind waiting for the second peer, token and no-token relay paths, paired Noise identities, direct-field refusal, and daemon restart.
+- `cargo clippy --workspace --locked --offline -- -D warnings`
+- `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked --offline`
+- Linux binaries built in an OrbStack `rust:1.91-bookworm` builder with the locked dependency set.
 
 The TLS tests assert that the configured provider contains only `X25519MLKEM768` and reject a classical `X25519`-only TLS peer in both client/server orientations.
 
@@ -40,11 +49,22 @@ The QUIC KEX label describes the configured hybrid-only provider; Quinn does not
 
 The end-to-end relay test ran inside an OrbStack Linux container using loopback only. Two independent QUIC client endpoints authenticated with the operator-supplied test token and bound the same ephemeral slot through the relay. One endpoint sent a `RelayForward` frame containing Noise-encrypted payload; the other received that unchanged frame and successfully decrypted the payload. The relay process handled only the outer frame type and slot and did not read the encrypted content. No host route or public network traffic was involved.
 
+## Three-node relay and TUN proof
+
+Three OrbStack containers ran on `weave-stage1-internal`, an `--internal` network at `172.31.251.0/24`: peer A at `172.31.251.2`, peer B at `172.31.251.3`, and relay C at `172.31.251.4`. The peer containers used separate Ed25519 seeds and TLS certificates. A and B were mutually paired by Ed25519 PeerId, pinned the relay certificate, and enabled relay mode without a token. Both daemon status responses reported the authenticated other peer, `transport=quic`, `route=relay`, and `kex=X25519MLKEM768 evidence=provider-restricted`.
+
+An encrypted text request was acknowledged over the live daemon relay sessions. A second send carrying direct address and certificate options was rejected while relay mode was enabled. There was no direct fallback. The relay's slot is derived from the sorted peer IDs and held only in memory; it sees outer framing and forwards opaque peer ciphertext.
+
+The same sessions carried a TCP echo across the paired Linux TUN devices. Peer A connected to peer B's TUN address `10.240.0.2:41000`; the returned 33-byte payload matched exactly. A and B ran with only `CAP_NET_ADMIN` and `CAP_MKNOD` (`CapEff=0x08001000`) to create/configure `/dev/net/tun`; relay C had no capabilities (`CapEff=0`). The internal network and each container's route table had no default route. Only the internal `172.31.251.0/24` and TUN `10.240.0.0/24` routes were present, so the proof did not route through the host or public internet.
+
+The first live relay attempt exposed a race where the first peer could send its initial Noise frame before the second peer joined. The relay now waits for both peer registrations before acknowledging either bind. A dedicated unit test covers that readiness behavior, and the three-node run passed after the fix.
+
 ## Remaining gaps
 
-- The daemon peer path currently sends encrypted text only; it does not connect the TUN packet loop to a live session. Each send rechecks QUIC and falls back to TLS/TCP; unit tests cover selecting QUIC again after UDP recovers. A live OrbStack run exercised QUIC, TCP fallback, then QUIC again after the peer listener returned.
-- The standalone relay uses an operator-supplied token, two-peer RAM-only slots, and bounded queues. It is not integrated into daemon routing and has no managed credential issuer, revocation, or production lifecycle controls.
-- TUN packet routing has unit coverage, and the ignored Linux interface smoke test passed in an ephemeral OrbStack container. All capabilities were dropped, then only `NET_ADMIN` and `MKNOD` were added to create `/dev/net/tun` and configure the interface. It created `wvtun0` with `10.203.0.1/24` and the TCP-fallback MTU. No routes were installed and no packet was forwarded to the host or public network. This verifies interface creation only, not end-to-end tunnel traffic.
+- TUN dispatch currently requires exactly one active paired relay session. It drops packets when there is no session or more than one session because peer route selection is not implemented.
+- Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
+- Managed relay enrollment, credential issuance/revocation, persistence, and production lifecycle controls are not implemented. Self-hosting has no Freeborn account or credential dependency; the optional token is operator supplied.
+- Quinn does not expose the negotiated key exchange group through the current API. QUIC status reports the hybrid-only provider policy rather than claiming to observe the group. TLS/TCP status reports the group observed in the established rustls connection.
 - No background QUIC upgrade, production relay enrollment, GUI integration, or deployment has been demonstrated.
 - The proof uses temporary self-signed certificates and a private container network; certificate issuance, device enrollment, and operation across public networks remain out of scope.
 

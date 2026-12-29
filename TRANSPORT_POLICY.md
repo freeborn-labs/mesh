@@ -1,6 +1,6 @@
 # Weave transport and cryptography policy
 
-This records Stage 1 behavior and evidence. The workspace is still a local proof of concept; its authenticated daemon session currently carries text, not TUN packets.
+This records Stage 1 behavior and evidence. The workspace is still a local proof of concept. Its authenticated daemon session carries text and can carry TUN packets through one active relay peer.
 
 ## Cryptography
 
@@ -12,11 +12,11 @@ This records Stage 1 behavior and evidence. The workspace is still a local proof
 
 ## Transport
 
-- QUIC/UDP is primary. TUN data uses QUIC datagrams, one Weave frame per datagram. The current text/session handshake uses a reliable bidirectional QUIC stream so acknowledgements survive connection shutdown.
+- QUIC/UDP is primary. Daemon relay application data, including TUN packets, currently uses a reliable bidirectional QUIC stream so Noise counters stay ordered and acknowledgements survive connection shutdown. TUN packet datagrams are not yet used.
 - When UDP probing fails, use TLS 1.3 over TCP:443 with 2-byte length-prefixed Weave frames. Never tunnel QUIC over TCP.
-- Direct P2P and self-hosted modes must not contact Freeborn servers. The relay proof accepts only an operator-supplied token; it has no Freeborn credential or server dependency. Managed relay enrollment is not implemented.
+- Direct P2P and self-hosted modes must not contact Freeborn servers. A self-hosted relay has no token by default; operators may set their own optional token. Managed relay enrollment is not implemented.
 - Relays forward opaque ciphertext and route by ephemeral IDs held in RAM. Do not persist IP-to-peer mappings or log addresses, peer IDs, keys, or payloads.
-- The current daemon defaults to direct private/local addresses. The standalone QUIC relay is opt-in and currently requires operator-provisioned credentials; daemon integration is not implemented.
+- The daemon defaults to direct mode. Relay mode is opt-in, uses a pinned operator relay certificate and optional operator token, and fails closed without direct fallback. The relay waits until both peers join an ephemeral slot before acknowledging either bind.
 
 ## Wire and packet handling
 

@@ -2,7 +2,7 @@
 
 Early development. This repository is not usable as a product and has no production service.
 
-The Rust workspace separates the reusable `weave-*` protocol crates from the `mesh-*` product crates. Current code includes binary frame parsing, Noise IK/XX handshakes, hybrid-only TLS 1.3 over QUIC and TCP, authenticated daemon text sessions, a TUN packet loop, an in-memory relay, and local Unix-socket IPC. Address selection, certificate provisioning, and deployment remain manual.
+The Rust workspace separates reusable `weave-*` protocol crates from `mesh-*` product crates. Current code includes binary frame parsing, Noise IK/XX handshakes, hybrid-only TLS 1.3 over QUIC and TCP, authenticated daemon sessions, a TUN packet path, an in-memory relay, and local Unix-socket IPC. Address selection, certificate provisioning, and deployment remain manual.
 
 ## Workspace
 
@@ -22,15 +22,19 @@ Pair a peer's Ed25519 PeerId locally, then send a text message over an explicitl
 
 ```sh
 freeborn-mesh pair <peer-id-hex>
-freeborn-mesh send <peer-id-hex> <private-address:443> <tls-name> <peer-certificate.pem> "hello"
+freeborn-mesh send <peer-id-hex> "hello" --address <private-address:443> --server-name <tls-name> --peer-certificate <peer-certificate.pem>
 freeborn-mesh status
 ```
 
-Noise XX authenticates both Ed25519 identities and encrypts the text. TLS certificate pinning authenticates the transport endpoint. QUIC status reports the hybrid-only provider policy; the current Quinn API does not expose its negotiated group. TLS/TCP status reports the group observed on the established rustls connection. This path sends text only; the TUN device is not yet wired to daemon sessions.
+Noise XX authenticates both Ed25519 identities and encrypts the text. TLS certificate pinning authenticates the transport endpoint. QUIC status reports the hybrid-only provider policy; the current Quinn API does not expose its negotiated group. TLS/TCP status reports the group observed on the established rustls connection.
 
-## QUIC relay proof of concept
+## Self-hosted QUIC relay
 
-`weave-relay` is a separate opt-in service. It requires an operator supplied TLS certificate/key and a shared token of at least 32 bytes, accepts only loopback/private/link-local listeners, keeps at most two peers per ephemeral slot in RAM, and forwards opaque `RelayForward` frames over QUIC datagrams. Start it with `WEAVE_RELAY_CERT`, `WEAVE_RELAY_KEY`, and `WEAVE_RELAY_TOKEN`, optionally setting `WEAVE_RELAY_LISTEN` or passing the listen address as the first argument. It has no Freeborn contact or credential dependency; direct remains the daemon data mode, and the CLI relay preference is not yet wired to daemon routing. The token is a local proof-of-concept bearer secret, not a managed enrollment or production relay credential system.
+Run `weave-relay` with `WEAVE_RELAY_CERT` and `WEAVE_RELAY_KEY`; set `WEAVE_RELAY_LISTEN` to a loopback, private, or link-local address. Self-hosted operation needs no token or Freeborn account. An operator can optionally require `WEAVE_RELAY_TOKEN` with at least 32 bytes. The relay holds two peers per ephemeral slot in RAM and forwards opaque frames. It waits for both peers before acknowledging a slot, so the first Noise handshake frame is not lost.
+
+For daemon relay mode, configure `FREEBORN_MESH_RELAY_ADDRESS`, `FREEBORN_MESH_RELAY_SERVER_NAME`, and `FREEBORN_MESH_RELAY_CERT` on each peer; `FREEBORN_MESH_RELAY_TOKEN` is optional and is operator supplied. Pair the remote Ed25519 PeerId on both daemons, then run `freeborn-mesh relay on`. Relay mode refuses direct address and certificate fields and does not fall back to direct connections. The daemon can attach a Linux TUN interface with `FREEBORN_MESH_TUN_ADDRESS`.
+
+Stage 1 routes TUN packets only when exactly one paired relay session is active. All encrypted peer application packets use the reliable QUIC stream to preserve Noise message ordering. Multi-peer TUN route selection, datagram packet forwarding, managed enrollment, and production lifecycle controls remain unimplemented.
 
 ## Build and checks
 
