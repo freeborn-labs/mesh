@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -9,6 +15,7 @@ use weave_crypto::Identity;
 use weave_proto::PeerId;
 
 const MAX_REQUEST_BYTES: usize = 4096;
+const MAX_STATE_BYTES: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
 struct Request {
@@ -22,13 +29,56 @@ struct Response {
     message: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     paired_peers: HashSet<String>,
     relay_enabled: bool,
 }
 
-async fn handle(mut stream: UnixStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
+#[derive(Deserialize, Serialize)]
+struct SavedState {
+    version: u8,
+    paired_peers: HashSet<String>,
+    relay_enabled: bool,
+}
+
+impl From<State> for SavedState {
+    fn from(state: State) -> Self {
+        Self {
+            version: 1,
+            paired_peers: state.paired_peers,
+            relay_enabled: state.relay_enabled,
+        }
+    }
+}
+
+impl TryFrom<SavedState> for State {
+    type Error = std::io::Error;
+
+    fn try_from(saved: SavedState) -> Result<Self, Self::Error> {
+        if saved.version != 1
+            || saved
+                .paired_peers
+                .iter()
+                .any(|peer_id| normalize_peer_id(peer_id).as_deref() != Some(peer_id))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Mesh state file has an unsupported version or invalid peer entry",
+            ));
+        }
+        Ok(Self {
+            paired_peers: saved.paired_peers,
+            relay_enabled: saved.relay_enabled,
+        })
+    }
+}
+
+async fn handle(
+    mut stream: UnixStream,
+    state: Arc<Mutex<State>>,
+    path: Arc<PathBuf>,
+) -> std::io::Result<()> {
     let mut input = Vec::with_capacity(256);
     let read_result = (&mut stream)
         .take((MAX_REQUEST_BYTES + 1) as u64)
@@ -37,7 +87,7 @@ async fn handle(mut stream: UnixStream, state: Arc<Mutex<State>>) -> std::io::Re
     let response = match read_result {
         Ok(size) if size <= MAX_REQUEST_BYTES && input.ends_with(b"\n") => {
             match serde_json::from_slice::<Request>(&input) {
-                Ok(request) => dispatch(request, &state).await,
+                Ok(request) => dispatch(request, &state, &path).await,
                 Err(_) => error("invalid IPC request"),
             }
         }
@@ -48,7 +98,7 @@ async fn handle(mut stream: UnixStream, state: Arc<Mutex<State>>) -> std::io::Re
     stream.write_all(&output).await
 }
 
-async fn dispatch(request: Request, state: &Mutex<State>) -> Response {
+async fn dispatch(request: Request, state: &Mutex<State>, path: &Path) -> Response {
     let mut state = state.lock().await;
     match request.command.as_str() {
         "status" if request.value.is_none() => Response {
@@ -63,26 +113,43 @@ async fn dispatch(request: Request, state: &Mutex<State>) -> Response {
                 state.paired_peers.len()
             ),
         },
-        "pair" => match request.value.as_deref().and_then(normalize_peer_id) {
-            Some(peer_id) => {
-                state.paired_peers.insert(peer_id);
-                Response {
+        "pair" => {
+            match request.value.as_deref().and_then(normalize_peer_id) {
+                Some(peer_id) => {
+                    let mut updated = state.clone();
+                    updated.paired_peers.insert(peer_id);
+                    if persist_state(path, &updated).is_err() {
+                        return error("could not safely save Mesh state");
+                    }
+                    *state = updated;
+                    Response {
                     ok: true,
-                    message: "peer added to this daemon's in-memory pairing allowlist; transport_session=not_started".into(),
+                    message: "peer added to the local pairing allowlist; transport_session=not_started".into(),
                 }
+                }
+                None => error("pair requires a 64-character hexadecimal PeerId"),
             }
-            None => error("pair requires a 64-character hexadecimal PeerId"),
-        },
+        }
         "relay" => match request.value.as_deref() {
             Some("on") => {
-                state.relay_enabled = true;
+                let mut updated = state.clone();
+                updated.relay_enabled = true;
+                if persist_state(path, &updated).is_err() {
+                    return error("could not safely save Mesh state");
+                }
+                *state = updated;
                 Response {
                     ok: true,
                     message: "relay preference enabled; transport_session=not_started".into(),
                 }
             }
             Some("off") => {
-                state.relay_enabled = false;
+                let mut updated = state.clone();
+                updated.relay_enabled = false;
+                if persist_state(path, &updated).is_err() {
+                    return error("could not safely save Mesh state");
+                }
+                *state = updated;
                 Response {
                     ok: true,
                     message: "direct mode selected; transport_session=not_started".into(),
@@ -92,6 +159,138 @@ async fn dispatch(request: Request, state: &Mutex<State>) -> Response {
         },
         _ => error("unsupported or invalid command"),
     }
+}
+
+fn state_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("FREEBORN_MESH_STATE") {
+        return PathBuf::from(path);
+    }
+    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(path).join("freeborn-mesh/state.json");
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local/state/freeborn-mesh/state.json")
+}
+
+fn load_state(path: &Path) -> std::io::Result<State> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path needs a parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    secure_directory(parent)?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(error) => Err(error),
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() || metadata.len() > MAX_STATE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Mesh state path is not a regular bounded file",
+                ));
+            }
+            secure_file_permissions(&metadata)?;
+            let bytes = fs::read(path)?;
+            let saved: SavedState = serde_json::from_slice(&bytes).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Mesh state file is corrupt",
+                )
+            })?;
+            State::try_from(saved)
+        }
+    }
+}
+
+fn persist_state(path: &Path, state: &State) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path needs a parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    secure_directory(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Mesh state path is not a regular file",
+                ));
+            }
+            secure_file_permissions(&metadata)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let bytes = serde_json::to_vec(&SavedState {
+        version: 1,
+        paired_peers: state.paired_peers.clone(),
+        relay_enabled: state.relay_enabled,
+    })
+    .map_err(std::io::Error::other)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Mesh state exceeds the size limit",
+        ));
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let temporary = path.with_extension(format!("tmp-{}-{timestamp}", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn secure_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_directory(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_file_permissions(metadata: &fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Mesh state file permissions are too broad",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_file_permissions(_metadata: &fs::Metadata) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn normalize_peer_id(value: &str) -> Option<String> {
@@ -160,12 +359,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     }
-    let state = Arc::new(Mutex::new(State::default()));
+    let saved_path = state_path();
+    let saved_state = load_state(&saved_path)?;
+    let state = Arc::new(Mutex::new(saved_state));
+    let path = Arc::new(saved_path);
     loop {
         let (stream, _) = listener.accept().await?;
         let state = Arc::clone(&state);
+        let path = Arc::clone(&path);
         tokio::spawn(async move {
-            if let Err(error) = handle(stream, state).await {
+            if let Err(error) = handle(stream, state, path).await {
                 tracing::debug!(error = %error, "local IPC request failed");
             }
         });
@@ -176,15 +379,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    fn temporary_state_path(label: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "mesh-daemon-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos())
+            ))
+            .join("state.json")
+    }
+
     #[tokio::test]
     async fn direct_is_default_and_relay_toggle_reports_policy_only() {
         let state = Mutex::new(State::default());
+        let path = temporary_state_path("mode");
         let direct = dispatch(
             Request {
                 command: "status".into(),
                 value: None,
             },
             &state,
+            &path,
         )
         .await;
         assert!(direct.message.contains("mode=direct"));
@@ -196,6 +413,7 @@ mod tests {
                 value: Some("on".into()),
             },
             &state,
+            &path,
         )
         .await;
         assert!(relay.ok);
@@ -207,14 +425,19 @@ mod tests {
                 value: None,
             },
             &state,
+            &path,
         )
         .await;
         assert!(status.message.contains("mode=relay"));
+        if let Some(parent) = path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
     }
 
     #[tokio::test]
     async fn pairing_accepts_only_hex_peer_ids_and_deduplicates() {
         let state = Mutex::new(State::default());
+        let path = temporary_state_path("pair");
         let identity = Identity::from_seed([5; 32]);
         let peer = identity.peer_id().0;
         let peer_id = peer
@@ -230,6 +453,7 @@ mod tests {
                         value: Some(peer_id),
                     },
                     &state,
+                    &path,
                 )
                 .await
                 .ok
@@ -242,8 +466,92 @@ mod tests {
                 value: Some("not-a-peer".into()),
             },
             &state,
+            &path,
         )
         .await;
         assert!(!invalid.ok);
+        if let Some(parent) = path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn state_survives_restart_with_private_file_permissions() -> std::io::Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("mesh-daemon-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let path = directory.join("state.json");
+        let identity = Identity::from_seed([8; 32]);
+        let peer = identity
+            .peer_id()
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let state = State {
+            paired_peers: HashSet::from([peer]),
+            relay_enabled: true,
+        };
+        persist_state(&path, &state)?;
+        let restored = load_state(&path)?;
+        assert_eq!(restored.paired_peers, state.paired_peers);
+        assert!(restored.relay_enabled);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&directory)?.permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(directory)
+    }
+
+    #[test]
+    fn corrupt_or_invalid_state_is_rejected() -> std::io::Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("mesh-daemon-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("state.json");
+        fs::write(&path, b"{broken")?;
+        assert!(load_state(&path).is_err());
+
+        fs::write(
+            &path,
+            br#"{"version":1,"paired_peers":["not-a-peer"],"relay_enabled":false}"#,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+        assert!(load_state(&path).is_err());
+        let identity = Identity::from_seed([11; 32]);
+        let peer = identity
+            .peer_id()
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        fs::write(
+            &path,
+            serde_json::to_vec(&SavedState {
+                version: 1,
+                paired_peers: HashSet::from([peer]),
+                relay_enabled: false,
+            })
+            .map_err(std::io::Error::other)?,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+            assert!(load_state(&path).is_err());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+        assert!(load_state(&path).is_ok());
+        fs::remove_dir_all(directory)
     }
 }
