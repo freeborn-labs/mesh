@@ -1,0 +1,18 @@
+[package]
+name = "mesh-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "freeborn-meshd"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+weave-crypto.workspace = true
+weave-proto.workspace = true
