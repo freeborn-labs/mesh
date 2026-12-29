@@ -7,9 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::{fs::File, io::AsyncWriteExt, net::TcpListener};
-use weave_crypto::{Identity, NoiseHandshake, NoiseSession};
-use weave_proto::{ControlPacket, Frame, MessageType, PeerId};
-use weave_transport::{Link, TlsTcpTransport, Transport};
+use weave_crypto::Identity;
+use weave_proto::PeerId;
+use weave_transport::{PeerSession, TlsTcpTransport, Transport, TransportKind};
 
 #[derive(Serialize, Deserialize)]
 enum Message {
@@ -82,163 +82,28 @@ fn peer_roots(path: &str) -> Result<rustls::RootCertStore> {
     Ok(roots)
 }
 
-fn identity_proof(identity: &Identity) -> Result<Vec<u8>> {
-    let packet = ControlPacket::IdentityProof {
-        peer: identity.peer_id(),
-        static_key: identity.x25519_public_key(),
-        signature: identity.sign_static_key_binding().to_vec(),
-    };
-    Ok(weave_proto::encode_control(&packet)?)
-}
-
-fn verify_identity_proof(
-    handshake: &NoiseHandshake,
-    payload: &[u8],
-    expected: PeerId,
-) -> Result<()> {
-    let ControlPacket::IdentityProof {
-        peer,
-        static_key,
-        signature,
-    } = weave_proto::decode_control(payload)?
-    else {
-        bail!("peer did not send an identity proof");
-    };
-    if peer != expected {
-        bail!("peer identity does not match the paired PeerId");
-    }
-    if handshake.remote_static() != Some(static_key) {
-        bail!("Noise static key does not match the identity proof");
-    }
-    Identity::verify_static_key_binding(peer, static_key, &signature)?;
-    Ok(())
-}
-
-async fn send_noise_frame(
-    link: &dyn Link,
-    kind: MessageType,
-    routing_id: [u8; 8],
-    payload: &[u8],
-) -> Result<()> {
-    link.send_frame(&Frame::new(kind, routing_id, 0, payload.to_vec()).encode()?)
-        .await?;
-    Ok(())
-}
-
-async fn recv_noise_frame(link: &dyn Link, expected: MessageType) -> Result<(Frame, Vec<u8>)> {
-    let bytes = link.recv_frame().await?;
-    let frame = Frame::decode(&bytes)?;
-    if frame.header.message_type != expected {
-        bail!("unexpected Weave handshake message type");
-    }
-    Ok((frame, bytes))
-}
-
-async fn report_link(link: &dyn Link) -> Result<()> {
-    let group = link
-        .negotiated_key_exchange_group()
-        .await
+fn report_session(session: &PeerSession) -> Result<()> {
+    let group = session
+        .negotiated_group()
         .context("transport did not expose its negotiated TLS key exchange group")?;
     if group != rustls::NamedGroup::X25519MLKEM768 {
         bail!("transport negotiated an unexpected TLS key exchange group: {group:?}");
     }
-    println!("LINK auth=mutual-tls kex={group:?} e2ee=noise_xx route=direct");
+    let route = match session.transport_kind() {
+        TransportKind::Quic => "direct-quic",
+        TransportKind::TlsTcp => "direct-tls-tcp",
+    };
+    println!("LINK auth=noise-xx kex={group:?} route={route}");
     Ok(())
 }
 
-async fn establish_initiator(
-    link: &dyn Link,
-    identity: &Identity,
-    expected_peer: PeerId,
-    routing_id: [u8; 8],
-) -> Result<NoiseSession> {
-    let mut handshake = NoiseHandshake::initiator(identity)?;
-    let mut output = vec![0; 512];
-    let size = handshake.write_message(b"", &mut output)?;
-    send_noise_frame(
-        link,
-        MessageType::HandshakeInit,
-        routing_id,
-        &output[..size],
-    )
-    .await?;
-    let (response, _) = recv_noise_frame(link, MessageType::HandshakeResp).await?;
-    if response.header.routing_id != routing_id {
-        bail!("peer changed the ephemeral routing ID");
-    }
-    let mut payload = vec![0; 512];
-    let size = handshake.read_message(&response.payload, &mut payload)?;
-    verify_identity_proof(&handshake, &payload[..size], expected_peer)?;
-    let proof = identity_proof(identity)?;
-    let size = handshake.write_message(&proof, &mut output)?;
-    send_noise_frame(
-        link,
-        MessageType::HandshakeInit,
-        routing_id,
-        &output[..size],
-    )
-    .await?;
-    handshake.into_session().map_err(Into::into)
-}
-
-async fn establish_responder(
-    link: &dyn Link,
-    identity: &Identity,
-    expected_peer: PeerId,
-) -> Result<(NoiseSession, [u8; 8])> {
-    let (_, first_bytes) = recv_noise_frame(link, MessageType::HandshakeInit).await?;
-    let first = Frame::decode(&first_bytes)?;
-    let routing_id = first.header.routing_id;
-    let mut handshake = NoiseHandshake::responder(identity)?;
-    let mut payload = vec![0; 512];
-    handshake.read_message(&first.payload, &mut payload)?;
-    let proof = identity_proof(identity)?;
-    let mut output = vec![0; 512];
-    let size = handshake.write_message(&proof, &mut output)?;
-    send_noise_frame(
-        link,
-        MessageType::HandshakeResp,
-        routing_id,
-        &output[..size],
-    )
-    .await?;
-    let (third, _) = recv_noise_frame(link, MessageType::HandshakeInit).await?;
-    if third.header.routing_id != routing_id {
-        bail!("peer changed the ephemeral routing ID");
-    }
-    let size = handshake.read_message(&third.payload, &mut payload)?;
-    verify_identity_proof(&handshake, &payload[..size], expected_peer)?;
-    Ok((handshake.into_session()?, routing_id))
-}
-
-async fn send_message(
-    link: &dyn Link,
-    session: &mut NoiseSession,
-    routing_id: [u8; 8],
-    message: &Message,
-) -> Result<()> {
+async fn send_message(session: &mut PeerSession, message: &Message) -> Result<()> {
     let plaintext = postcard::to_allocvec(message)?;
-    let mut ciphertext = vec![0; plaintext.len() + 16];
-    let size = session.encrypt(&plaintext, &mut ciphertext)?;
-    ciphertext.truncate(size);
-    link.send_frame(&Frame::new(MessageType::Data, routing_id, 0, ciphertext).encode()?)
-        .await?;
-    Ok(())
+    session.send(&plaintext).await
 }
 
-async fn recv_message(
-    link: &dyn Link,
-    session: &mut NoiseSession,
-    expected_route: [u8; 8],
-) -> Result<Message> {
-    let bytes = link.recv_frame().await?;
-    let frame = Frame::decode(&bytes)?;
-    if frame.header.message_type != MessageType::Data || frame.header.routing_id != expected_route {
-        bail!("unexpected application frame");
-    }
-    let mut plaintext = vec![0; frame.payload.len()];
-    let size = session.decrypt(&frame.payload, &mut plaintext)?;
-    Ok(postcard::from_bytes(&plaintext[..size])?)
+async fn recv_message(session: &mut PeerSession) -> Result<Message> {
+    Ok(postcard::from_bytes(&session.receive().await?)?)
 }
 
 async fn listen(args: &[String]) -> Result<()> {
@@ -258,31 +123,30 @@ async fn listen(args: &[String]) -> Result<()> {
     let transport = TlsTcpTransport::server_with_client_roots(listener, certificates, key, roots)?;
     println!("READY id={} bind={bind}", peer_id_text(identity.peer_id()));
     let link = transport.accept().await?;
-    report_link(link.as_ref()).await?;
-    let (mut session, route) = establish_responder(link.as_ref(), &identity, expected_peer).await?;
-    match recv_message(link.as_ref(), &mut session, route).await? {
+    let mut session = PeerSession::accept(link, &identity, Some(expected_peer)).await?;
+    report_session(&session)?;
+    match recv_message(&mut session).await? {
         Message::Text(text) => {
             println!("TEXT received bytes={}", text.len());
-            send_message(link.as_ref(), &mut session, route, &Message::TextAck).await?;
+            send_message(&mut session, &Message::TextAck).await?;
         }
         _ => bail!("expected text message"),
     }
-    let (name, size, expected_hash) = match recv_message(link.as_ref(), &mut session, route).await?
-    {
+    let (name, size, expected_hash) = match recv_message(&mut session).await? {
         Message::FileOffer { name, size, blake3 } => (name, size, blake3),
         _ => bail!("expected file offer"),
     };
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         bail!("remote file name is invalid");
     }
-    send_message(link.as_ref(), &mut session, route, &Message::FileAccept).await?;
+    send_message(&mut session, &Message::FileAccept).await?;
     tokio::fs::create_dir_all(&args[7]).await?;
     let path = unique_path(Path::new(&args[7]), &name);
     let mut file = File::create(&path).await?;
     let mut remaining = size;
     let mut hasher = blake3::Hasher::new();
     while remaining > 0 {
-        let chunk = match recv_message(link.as_ref(), &mut session, route).await? {
+        let chunk = match recv_message(&mut session).await? {
             Message::FileChunk(chunk) => chunk,
             _ => bail!("expected file data"),
         };
@@ -299,9 +163,7 @@ async fn listen(args: &[String]) -> Result<()> {
         bail!("received file failed BLAKE3 verification");
     }
     send_message(
-        link.as_ref(),
         &mut session,
-        route,
         &Message::FileResult {
             blake3: actual_hash.clone(),
         },
@@ -330,20 +192,10 @@ async fn send(args: &[String]) -> Result<()> {
     let transport =
         TlsTcpTransport::client_with_identity(roots, certificates, key, args[2].clone())?;
     let link = transport.connect(address).await?;
-    let route = rand::random::<[u8; 8]>();
-    report_link(link.as_ref()).await?;
-    let mut session = establish_initiator(link.as_ref(), &identity, expected_peer, route).await?;
-    send_message(
-        link.as_ref(),
-        &mut session,
-        route,
-        &Message::Text(args[9].clone()),
-    )
-    .await?;
-    if !matches!(
-        recv_message(link.as_ref(), &mut session, route).await?,
-        Message::TextAck
-    ) {
+    let mut session = PeerSession::initiate(link, &identity, expected_peer).await?;
+    report_session(&session)?;
+    send_message(&mut session, &Message::Text(args[9].clone())).await?;
+    if !matches!(recv_message(&mut session).await?, Message::TextAck) {
         bail!("peer did not acknowledge text");
     }
     let path = Path::new(&args[8]);
@@ -355,9 +207,7 @@ async fn send(args: &[String]) -> Result<()> {
     let data = tokio::fs::read(path).await?;
     let hash = blake3::hash(&data).to_hex().to_string();
     send_message(
-        link.as_ref(),
         &mut session,
-        route,
         &Message::FileOffer {
             name: name.clone(),
             size: data.len() as u64,
@@ -365,22 +215,13 @@ async fn send(args: &[String]) -> Result<()> {
         },
     )
     .await?;
-    if !matches!(
-        recv_message(link.as_ref(), &mut session, route).await?,
-        Message::FileAccept
-    ) {
+    if !matches!(recv_message(&mut session).await?, Message::FileAccept) {
         bail!("peer did not accept file");
     }
     for chunk in data.chunks(1_024) {
-        send_message(
-            link.as_ref(),
-            &mut session,
-            route,
-            &Message::FileChunk(chunk.to_vec()),
-        )
-        .await?;
+        send_message(&mut session, &Message::FileChunk(chunk.to_vec())).await?;
     }
-    match recv_message(link.as_ref(), &mut session, route).await? {
+    match recv_message(&mut session).await? {
         Message::FileResult { blake3 } if blake3 == hash => {
             println!("FILE name={name} bytes={} blake3={hash}", data.len())
         }

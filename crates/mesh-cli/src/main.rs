@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, path::PathBuf};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -24,6 +25,14 @@ enum Command {
     Pair { peer_id: String },
     /// Select relay routing; direct mode is the default.
     Relay { mode: RelayMode },
+    /// Send one encrypted text message to an explicitly paired private peer.
+    Send {
+        peer_id: String,
+        address: SocketAddr,
+        server_name: String,
+        peer_certificate: PathBuf,
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -36,6 +45,15 @@ enum RelayMode {
 struct Request<'a> {
     command: &'a str,
     value: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SendRequest<'a> {
+    peer_id: &'a str,
+    address: SocketAddr,
+    server_name: &'a str,
+    peer_certificate_pem: String,
+    message: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -57,7 +75,29 @@ async fn main() -> Result<()> {
                 RelayMode::Off => "off",
             }),
         ),
+        Command::Send {
+            peer_id,
+            address,
+            server_name,
+            peer_certificate,
+            message,
+        } => {
+            let peer_certificate_pem = tokio::fs::read_to_string(peer_certificate).await?;
+            let request = SendRequest {
+                peer_id,
+                address: *address,
+                server_name,
+                peer_certificate_pem,
+                message,
+            };
+            let request = serde_json::to_string(&request)?;
+            return request_daemon("send", Some(&request)).await;
+        }
     };
+    request_daemon(command, value).await
+}
+
+async fn request_daemon(command: &str, value: Option<&str>) -> Result<()> {
     let path =
         std::env::var("FREEBORN_MESH_SOCKET").unwrap_or_else(|_| "/tmp/freeborn-meshd.sock".into());
     let mut stream = UnixStream::connect(path)

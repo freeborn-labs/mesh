@@ -905,12 +905,16 @@ dependencies = [
 name = "mesh-daemon"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "weave-crypto",
  "weave-proto",
+ "weave-transport",
 ]
 
 [[package]]
@@ -1761,9 +1765,14 @@ dependencies = [
 name = "weave-relay"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "rustls",
+ "rustls-pemfile",
+ "subtle",
  "tokio",
  "tracing",
  "weave-proto",
+ "weave-transport",
 ]
 
 [[package]]

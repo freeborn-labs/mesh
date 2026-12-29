@@ -1,18 +1,27 @@
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{BufReader, Write},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    net::{TcpListener, UnixListener, UnixStream},
     sync::Mutex,
 };
 use weave_crypto::Identity;
 use weave_proto::PeerId;
+use weave_transport::{
+    PeerSession, QuicTransport, TlsTcpTransport, Transport, TransportKind, happy_eyeballs,
+};
 
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_STATE_BYTES: u64 = 64 * 1024;
@@ -33,6 +42,15 @@ struct Response {
 struct State {
     paired_peers: HashSet<String>,
     relay_enabled: bool,
+    last_session: Option<SessionStatus>,
+}
+
+#[derive(Clone)]
+struct SessionStatus {
+    peer_id: String,
+    transport: String,
+    key_exchange: String,
+    key_exchange_evidence: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -40,6 +58,38 @@ struct SavedState {
     version: u8,
     paired_peers: HashSet<String>,
     relay_enabled: bool,
+}
+
+struct NetworkRuntime {
+    identity: Arc<Identity>,
+    listener: Arc<TlsTcpTransport>,
+    quic_listener: Option<Arc<QuicTransport>>,
+    listen_address: SocketAddr,
+    active_sessions: Arc<AtomicUsize>,
+}
+
+struct ActiveSession(Arc<AtomicUsize>);
+
+impl ActiveSession {
+    fn begin(sessions: &Arc<AtomicUsize>) -> Self {
+        sessions.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(sessions))
+    }
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Deserialize)]
+struct SendRequest {
+    peer_id: String,
+    address: SocketAddr,
+    server_name: String,
+    peer_certificate_pem: String,
+    message: String,
 }
 
 impl From<State> for SavedState {
@@ -70,6 +120,7 @@ impl TryFrom<SavedState> for State {
         Ok(Self {
             paired_peers: saved.paired_peers,
             relay_enabled: saved.relay_enabled,
+            last_session: None,
         })
     }
 }
@@ -78,6 +129,7 @@ async fn handle(
     mut stream: UnixStream,
     state: Arc<Mutex<State>>,
     path: Arc<PathBuf>,
+    network: Option<Arc<NetworkRuntime>>,
 ) -> std::io::Result<()> {
     let mut input = Vec::with_capacity(256);
     let read_result = (&mut stream)
@@ -87,7 +139,7 @@ async fn handle(
     let response = match read_result {
         Ok(size) if size <= MAX_REQUEST_BYTES && input.ends_with(b"\n") => {
             match serde_json::from_slice::<Request>(&input) {
-                Ok(request) => dispatch(request, &state, &path).await,
+                Ok(request) => dispatch_with_network(request, &state, &path, network).await,
                 Err(_) => error("invalid IPC request"),
             }
         }
@@ -98,19 +150,63 @@ async fn handle(
     stream.write_all(&output).await
 }
 
+#[cfg(test)]
 async fn dispatch(request: Request, state: &Mutex<State>, path: &Path) -> Response {
+    dispatch_with_network(request, state, path, None).await
+}
+
+async fn dispatch_with_network(
+    request: Request,
+    state: &Mutex<State>,
+    path: &Path,
+    network: Option<Arc<NetworkRuntime>>,
+) -> Response {
+    if request.command == "send" {
+        return dispatch_send(request.value.as_deref(), state, network).await;
+    }
     let mut state = state.lock().await;
     match request.command.as_str() {
         "status" if request.value.is_none() => Response {
             ok: true,
             message: format!(
-                "daemon_ready; mode={}; paired_peers={}; transport_session=not_started",
+                "daemon_ready; local_peer={}; mode={}; paired_peers={}; listener={}; sessions_active={}; transport_session={}",
+                network.as_ref().map_or_else(
+                    || "unconfigured".into(),
+                    |network| peer_id_string(network.identity.peer_id())
+                ),
                 if state.relay_enabled {
                     "relay"
                 } else {
                     "direct"
                 },
-                state.paired_peers.len()
+                state.paired_peers.len(),
+                network.as_ref().map_or_else(
+                    || "disabled".into(),
+                    |network| {
+                        format!(
+                            "{}:{}",
+                            if network.quic_listener.is_some() {
+                                "tls-tcp+quic"
+                            } else {
+                                "tls-tcp"
+                            },
+                            network.listen_address
+                        )
+                    }
+                ),
+                network
+                    .as_ref()
+                    .map_or(0, |network| network.active_sessions.load(Ordering::Relaxed)),
+                state.last_session.as_ref().map_or_else(
+                    || "not_started".into(),
+                    |session| format!(
+                        "authenticated peer={} transport={} kex={} evidence={}",
+                        session.peer_id,
+                        session.transport,
+                        session.key_exchange,
+                        session.key_exchange_evidence
+                    )
+                )
             ),
         },
         "pair" => {
@@ -161,6 +257,269 @@ async fn dispatch(request: Request, state: &Mutex<State>, path: &Path) -> Respon
     }
 }
 
+async fn dispatch_send(
+    value: Option<&str>,
+    state: &Mutex<State>,
+    network: Option<Arc<NetworkRuntime>>,
+) -> Response {
+    let Some(network) = network else {
+        return error("peer transport is not configured");
+    };
+    let Some(value) = value else {
+        return error("send request is missing its payload");
+    };
+    let request: SendRequest = match serde_json::from_str(value) {
+        Ok(request) => request,
+        Err(_) => return error("send request is invalid"),
+    };
+    let Some(peer_id_text) = normalize_peer_id(&request.peer_id) else {
+        return error("send requires a valid paired PeerId");
+    };
+    if !is_private_or_local(request.address.ip()) {
+        return error("public peer addresses are disabled");
+    }
+    if request.address.port() != 443 {
+        return error("peer transport must use port 443");
+    }
+    if request.server_name.is_empty()
+        || request.server_name.len() > 253
+        || request.message.is_empty()
+        || request.message.len() > 1_900
+    {
+        return error("send message or server name is invalid or too large");
+    }
+    if !state.lock().await.paired_peers.contains(&peer_id_text) {
+        return error("peer is not in the local pairing allowlist");
+    }
+    let expected_peer = match parse_peer_id(&peer_id_text) {
+        Some(peer_id) => peer_id,
+        None => return error("paired PeerId is invalid"),
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    let certificates =
+        match rustls_pemfile::certs(&mut BufReader::new(request.peer_certificate_pem.as_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+        {
+            Ok(certificates) if !certificates.is_empty() => certificates,
+            _ => return error("peer certificate is invalid"),
+        };
+    for certificate in certificates {
+        if roots.add(certificate).is_err() {
+            return error("peer certificate is invalid");
+        }
+    }
+    let server_name = request.server_name;
+    let quic = match QuicTransport::client(
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+        roots.clone(),
+        server_name.clone(),
+    ) {
+        Ok(transport) => transport,
+        Err(_) => return error("could not configure hybrid QUIC transport"),
+    };
+    let tcp = match TlsTcpTransport::client(roots, server_name) {
+        Ok(transport) => transport,
+        Err(_) => return error("could not configure hybrid TLS fallback"),
+    };
+    let link = match tokio::time::timeout(
+        Duration::from_secs(10),
+        happy_eyeballs(&quic, &tcp, request.address, Duration::from_millis(350)),
+    )
+    .await
+    {
+        Ok(Ok(link)) => link,
+        Ok(Err(transport_error)) => {
+            return error(&format!("peer transport failed: {transport_error}"));
+        }
+        Err(_) => return error("peer transport connection timed out"),
+    };
+    let mut session = match PeerSession::initiate(link, &network.identity, expected_peer).await {
+        Ok(session) => session,
+        Err(auth_error) => {
+            return error(&format!("peer authentication failed: {auth_error}"));
+        }
+    };
+    let Some((key_exchange, evidence)) = session_key_exchange(&session) else {
+        return error("peer transport did not establish the required hybrid group");
+    };
+    let _active_session = ActiveSession::begin(&network.active_sessions);
+    state.lock().await.last_session = Some(SessionStatus {
+        peer_id: peer_id_text.clone(),
+        transport: transport_name(session.transport_kind()).into(),
+        key_exchange: key_exchange.into(),
+        key_exchange_evidence: evidence.into(),
+    });
+    let mut payload = b"weave-text-v1\0".to_vec();
+    payload.extend_from_slice(request.message.as_bytes());
+    if let Err(send_error) = session.send(&payload).await {
+        return error(&format!("encrypted send failed: {send_error}"));
+    }
+    match tokio::time::timeout(Duration::from_secs(5), session.receive()).await {
+        Ok(Ok(ack)) if ack == b"weave-text-ack-v1" => {}
+        Ok(Ok(_)) => return error("peer returned an invalid encrypted acknowledgement"),
+        Ok(Err(receive_error)) => {
+            return error(&format!(
+                "encrypted acknowledgement failed: {receive_error}"
+            ));
+        }
+        Err(_) => return error("timed out waiting for encrypted acknowledgement"),
+    }
+    if let Err(send_error) = session.send(b"weave-text-confirm-v1").await {
+        return error(&format!("encrypted confirmation failed: {send_error}"));
+    }
+    match tokio::time::timeout(Duration::from_secs(5), session.receive()).await {
+        Ok(Ok(complete)) if complete == b"weave-text-complete-v1" => {}
+        Ok(Ok(_)) => return error("peer returned an invalid completion confirmation"),
+        Ok(Err(receive_error)) => {
+            return error(&format!("encrypted completion failed: {receive_error}"));
+        }
+        Err(_) => return error("timed out waiting for encrypted completion"),
+    }
+    Response {
+        ok: true,
+        message: format!(
+            "authenticated peer={peer_id_text} transport={} kex={key_exchange} evidence={evidence} route=direct ack=received",
+            transport_name(session.transport_kind())
+        ),
+    }
+}
+
+async fn handle_incoming_link(
+    link: Box<dyn weave_transport::Link>,
+    network: Arc<NetworkRuntime>,
+    state: Arc<Mutex<State>>,
+) {
+    let mut session = match tokio::time::timeout(
+        Duration::from_secs(10),
+        PeerSession::accept(link, &network.identity, None),
+    )
+    .await
+    {
+        Ok(Ok(session)) => session,
+        Ok(Err(error)) => {
+            tracing::debug!(error = %error, "peer authentication failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("peer authentication timed out");
+            return;
+        }
+    };
+    let peer_id_text = peer_id_string(session.peer_id());
+    if !state.lock().await.paired_peers.contains(&peer_id_text) {
+        tracing::debug!(peer = %peer_id_text, "unpaired peer rejected");
+        return;
+    }
+    let Some((key_exchange, evidence)) = session_key_exchange(&session) else {
+        return;
+    };
+    let _active_session = ActiveSession::begin(&network.active_sessions);
+    state.lock().await.last_session = Some(SessionStatus {
+        peer_id: peer_id_text.clone(),
+        transport: transport_name(session.transport_kind()).into(),
+        key_exchange: key_exchange.into(),
+        key_exchange_evidence: evidence.into(),
+    });
+    match tokio::time::timeout(Duration::from_secs(10), session.receive()).await {
+        Ok(Ok(payload)) if payload.starts_with(b"weave-text-v1\0") => {
+            let text_bytes = payload.len() - b"weave-text-v1\0".len();
+            tracing::info!(peer = %peer_id_text, text_bytes, "authenticated peer text received");
+            if let Err(error) = session.send(b"weave-text-ack-v1").await {
+                tracing::debug!(error = %error, "could not acknowledge peer text");
+                return;
+            }
+            match tokio::time::timeout(Duration::from_secs(5), session.receive()).await {
+                Ok(Ok(confirm)) if confirm == b"weave-text-confirm-v1" => {}
+                Ok(Ok(_)) => {
+                    tracing::debug!(peer = %peer_id_text, "invalid peer completion confirmation");
+                    return;
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(peer = %peer_id_text, error = %error, "peer confirmation failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(peer = %peer_id_text, "peer confirmation timed out");
+                    return;
+                }
+            }
+            if let Err(error) = session.send(b"weave-text-complete-v1").await {
+                tracing::debug!(error = %error, "could not complete peer text session");
+                return;
+            }
+            match tokio::time::timeout(Duration::from_secs(5), session.receive()).await {
+                Ok(Err(_)) => {}
+                Ok(Ok(_)) => {
+                    tracing::debug!(peer = %peer_id_text, "unexpected frame after completion")
+                }
+                Err(_) => tracing::debug!(peer = %peer_id_text, "peer close timed out"),
+            }
+        }
+        Ok(Ok(_)) => tracing::debug!(peer = %peer_id_text, "invalid peer application message"),
+        Ok(Err(error)) => {
+            tracing::debug!(peer = %peer_id_text, error = %error, "peer receive failed")
+        }
+        Err(_) => tracing::debug!(peer = %peer_id_text, "peer message timed out"),
+    }
+}
+
+fn transport_name(kind: TransportKind) -> &'static str {
+    match kind {
+        TransportKind::Quic => "quic",
+        TransportKind::TlsTcp => "tls-tcp",
+    }
+}
+
+fn session_key_exchange(session: &PeerSession) -> Option<(&'static str, &'static str)> {
+    match (session.transport_kind(), session.negotiated_group()) {
+        (TransportKind::TlsTcp, Some(rustls::NamedGroup::X25519MLKEM768)) => {
+            Some(("X25519MLKEM768", "observed"))
+        }
+        (TransportKind::Quic, None) => Some(("X25519MLKEM768", "provider-restricted")),
+        (TransportKind::Quic, Some(rustls::NamedGroup::X25519MLKEM768)) => {
+            Some(("X25519MLKEM768", "observed"))
+        }
+        _ => None,
+    }
+}
+
+async fn run_transport_listener<T: Transport + 'static>(
+    transport: Arc<T>,
+    network: Arc<NetworkRuntime>,
+    state: Arc<Mutex<State>>,
+) {
+    loop {
+        match transport.accept().await {
+            Ok(link) => {
+                tokio::spawn(handle_incoming_link(
+                    link,
+                    Arc::clone(&network),
+                    Arc::clone(&state),
+                ));
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "incoming transport handshake failed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn run_incoming(network: Arc<NetworkRuntime>, state: Arc<Mutex<State>>) {
+    tokio::spawn(run_transport_listener(
+        Arc::clone(&network.listener),
+        Arc::clone(&network),
+        Arc::clone(&state),
+    ));
+    if let Some(quic_listener) = &network.quic_listener {
+        tokio::spawn(run_transport_listener(
+            Arc::clone(quic_listener),
+            network,
+            state,
+        ));
+    }
+}
+
 fn state_path() -> PathBuf {
     if let Some(path) = std::env::var_os("FREEBORN_MESH_STATE") {
         return PathBuf::from(path);
@@ -172,6 +531,99 @@ fn state_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local/state/freeborn-mesh/state.json")
+}
+
+async fn load_network_runtime() -> Result<Option<Arc<NetworkRuntime>>> {
+    let Ok(listen) = std::env::var("FREEBORN_MESH_LISTEN") else {
+        return Ok(None);
+    };
+    let listen_address: SocketAddr = listen.parse().context("invalid FREEBORN_MESH_LISTEN")?;
+    if !is_private_or_local(listen_address.ip()) {
+        anyhow::bail!("Mesh listener must bind to a local or private address");
+    }
+    let seed_path = required_path("FREEBORN_MESH_IDENTITY_SEED")?;
+    let certificate_path = required_path("FREEBORN_MESH_TLS_CERT")?;
+    let key_path = required_path("FREEBORN_MESH_TLS_KEY")?;
+    let metadata = fs::symlink_metadata(&seed_path)?;
+    if !metadata.file_type().is_file() || metadata.len() != 32 {
+        anyhow::bail!("Mesh identity seed must be a regular 32-byte file");
+    }
+    secure_file_permissions(&metadata)?;
+    let seed: [u8; 32] = fs::read(&seed_path)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Mesh identity seed must contain 32 bytes"))?;
+    let identity = Arc::new(Identity::from_seed(seed));
+
+    let certificate_file = fs::File::open(certificate_path)?;
+    let certificates = rustls_pemfile::certs(&mut BufReader::new(certificate_file))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if certificates.is_empty() {
+        anyhow::bail!("Mesh TLS certificate file is empty");
+    }
+    let key_metadata = fs::symlink_metadata(&key_path)?;
+    if !key_metadata.file_type().is_file() {
+        anyhow::bail!("Mesh TLS key must be a regular file");
+    }
+    secure_file_permissions(&key_metadata)?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(key_path)?))?
+        .context("Mesh TLS key file is empty")?;
+    let quic_enabled = match std::env::var("FREEBORN_MESH_QUIC").as_deref() {
+        Ok("off") => false,
+        Ok("on") | Err(std::env::VarError::NotPresent) => true,
+        _ => anyhow::bail!("FREEBORN_MESH_QUIC must be on or off"),
+    };
+    let tcp_listener = TcpListener::bind(listen_address).await?;
+    let listen_address = tcp_listener.local_addr()?;
+    let quic_listener = if quic_enabled {
+        Some(Arc::new(QuicTransport::server(
+            listen_address,
+            certificates.clone(),
+            key.clone_key(),
+        )?))
+    } else {
+        None
+    };
+    let listener = TlsTcpTransport::server(tcp_listener, certificates, key)?;
+    Ok(Some(Arc::new(NetworkRuntime {
+        identity,
+        listener: Arc::new(listener),
+        quic_listener,
+        listen_address,
+        active_sessions: Arc::new(AtomicUsize::new(0)),
+    })))
+}
+
+fn required_path(name: &str) -> Result<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("{name} is required when FREEBORN_MESH_LISTEN is set"))
+}
+
+fn is_private_or_local(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_private() || address.is_loopback() || address.is_link_local()
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
+        }
+    }
+}
+
+fn parse_peer_id(value: &str) -> Option<PeerId> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut peer_id = [0; 32];
+    for (index, offset) in (0..bytes.len()).step_by(2).enumerate() {
+        peer_id[index] = (hex_value(bytes[offset])? << 4) | hex_value(bytes[offset + 1])?;
+    }
+    Some(PeerId(peer_id))
+}
+
+fn peer_id_string(peer_id: PeerId) -> String {
+    peer_id.0.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn load_state(path: &Path) -> std::io::Result<State> {
@@ -401,12 +853,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let saved_state = load_state(&saved_path)?;
     let state = Arc::new(Mutex::new(saved_state));
     let path = Arc::new(saved_path);
+    let network = load_network_runtime().await?;
+    if let Some(network) = &network {
+        tracing::info!(
+            peer = %peer_id_string(network.identity.peer_id()),
+            listen = %network.listen_address,
+            "authenticated peer transport ready"
+        );
+        tokio::spawn(run_incoming(Arc::clone(network), Arc::clone(&state)));
+    }
     loop {
         let (stream, _) = listener.accept().await?;
         let state = Arc::clone(&state);
         let path = Arc::clone(&path);
+        let network = network.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle(stream, state, path).await {
+            if let Err(error) = handle(stream, state, path, network).await {
                 tracing::debug!(error = %error, "local IPC request failed");
             }
         });
@@ -477,6 +939,16 @@ mod tests {
                     .map_or(0, |duration| duration.as_nanos())
             ))
             .join("state.json")
+    }
+
+    #[test]
+    fn peer_transport_rejects_public_addresses() {
+        assert!(is_private_or_local("127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_local("172.31.243.3".parse().unwrap()));
+        assert!(!is_private_or_local("8.8.8.8".parse().unwrap()));
+        assert!(!is_private_or_local(
+            "2001:4860:4860::8888".parse().unwrap()
+        ));
     }
 
     #[tokio::test]
@@ -579,6 +1051,7 @@ mod tests {
         let state = State {
             paired_peers: HashSet::from([peer]),
             relay_enabled: true,
+            last_session: None,
         };
         persist_state(&path, &state)?;
         let restored = load_state(&path)?;

@@ -11,6 +11,9 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use weave_proto::{Frame, MAX_CONTROL_FRAME};
 
+mod session;
+pub use session::PeerSession;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportKind {
     Quic,
@@ -39,6 +42,12 @@ pub trait Link: Send + Sync {
     }
     async fn send_frame(&self, frame: &[u8]) -> Result<(), TransportError>;
     async fn recv_frame(&self) -> Result<Vec<u8>, TransportError>;
+    async fn send_reliable_frame(&self, frame: &[u8]) -> Result<(), TransportError> {
+        self.send_frame(frame).await
+    }
+    async fn recv_reliable_frame(&self) -> Result<Vec<u8>, TransportError> {
+        self.recv_frame().await
+    }
 }
 
 #[async_trait]
@@ -172,7 +181,15 @@ impl Transport for QuicTransport {
         let connection = incoming
             .await
             .map_err(|error| TransportError::Quic(error.to_string()))?;
-        Ok(Box::new(QuicLink { connection }))
+        let (send, receive) = tokio::time::timeout(Duration::from_secs(5), connection.accept_bi())
+            .await
+            .map_err(|_| TransportError::Quic("timed out waiting for a session stream".into()))?
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
+        Ok(Box::new(QuicLink {
+            connection,
+            reliable_send: tokio::sync::Mutex::new(send),
+            reliable_receive: tokio::sync::Mutex::new(receive),
+        }))
     }
 
     async fn connect(&self, address: SocketAddr) -> Result<Box<dyn Link>, TransportError> {
@@ -182,12 +199,22 @@ impl Transport for QuicTransport {
             .map_err(|error| TransportError::Quic(error.to_string()))?
             .await
             .map_err(|error| TransportError::Quic(error.to_string()))?;
-        Ok(Box::new(QuicLink { connection }))
+        let (send, receive) = connection
+            .open_bi()
+            .await
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
+        Ok(Box::new(QuicLink {
+            connection,
+            reliable_send: tokio::sync::Mutex::new(send),
+            reliable_receive: tokio::sync::Mutex::new(receive),
+        }))
     }
 }
 
 struct QuicLink {
     connection: quinn::Connection,
+    reliable_send: tokio::sync::Mutex<quinn::SendStream>,
+    reliable_receive: tokio::sync::Mutex<quinn::RecvStream>,
 }
 
 #[async_trait]
@@ -210,6 +237,40 @@ impl Link for QuicLink {
             .await
             .map_err(|error| TransportError::Quic(error.to_string()))?
             .to_vec();
+        Frame::decode(&frame).map_err(|_| TransportError::MalformedFrame)?;
+        Ok(frame)
+    }
+
+    async fn send_reliable_frame(&self, frame: &[u8]) -> Result<(), TransportError> {
+        Frame::decode(frame).map_err(|_| TransportError::MalformedFrame)?;
+        let length = u16::try_from(frame.len()).map_err(|_| TransportError::MalformedFrame)?;
+        let mut stream = self.reliable_send.lock().await;
+        stream
+            .write_all(&length.to_be_bytes())
+            .await
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
+        stream
+            .write_all(frame)
+            .await
+            .map_err(|error| TransportError::Quic(error.to_string()))
+    }
+
+    async fn recv_reliable_frame(&self) -> Result<Vec<u8>, TransportError> {
+        let mut stream = self.reliable_receive.lock().await;
+        let mut prefix = [0; 2];
+        stream
+            .read_exact(&mut prefix)
+            .await
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
+        let length = u16::from_be_bytes(prefix) as usize;
+        if !(12..=MAX_CONTROL_FRAME).contains(&length) {
+            return Err(TransportError::MalformedFrame);
+        }
+        let mut frame = vec![0; length];
+        stream
+            .read_exact(&mut frame)
+            .await
+            .map_err(|error| TransportError::Quic(error.to_string()))?;
         Frame::decode(&frame).map_err(|_| TransportError::MalformedFrame)?;
         Ok(frame)
     }
@@ -461,6 +522,38 @@ mod tests {
         let link = happy_eyeballs(&quic, &tcp, address, Duration::from_millis(10)).await?;
         assert_eq!(link.kind(), TransportKind::TlsTcp);
         assert_eq!(OBSERVED_PORT.load(Ordering::Relaxed), 443);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn later_connection_uses_quic_after_udp_recovers() -> Result<(), TransportError> {
+        let tcp = ProbeTransport {
+            kind: TransportKind::TlsTcp,
+            fails: false,
+        };
+        let address = "192.0.2.1:4444"
+            .parse()
+            .map_err(|_| TransportError::Unavailable)?;
+        let blocked_quic = ProbeTransport {
+            kind: TransportKind::Quic,
+            fails: true,
+        };
+        let recovered_quic = ProbeTransport {
+            kind: TransportKind::Quic,
+            fails: false,
+        };
+        assert_eq!(
+            happy_eyeballs(&blocked_quic, &tcp, address, Duration::from_millis(10))
+                .await?
+                .kind(),
+            TransportKind::TlsTcp
+        );
+        assert_eq!(
+            happy_eyeballs(&recovered_quic, &tcp, address, Duration::from_millis(10))
+                .await?
+                .kind(),
+            TransportKind::Quic
+        );
         Ok(())
     }
 
