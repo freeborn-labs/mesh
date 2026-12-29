@@ -163,4 +163,12 @@ mod tests {
         assert_eq!(mtu_for_transport(TransportKind::TlsTcp), 1_280);
         assert_eq!(mtu_for_transport(TransportKind::Quic), 1_400);
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires an isolated Linux container with NET_ADMIN and /dev/net/tun"]
+    async fn linux_tun_device_smoke_test() -> io::Result<()> {
+        let _device = create_device("wvtun0", "10.203.0.1", 24, TransportKind::TlsTcp)?;
+        Ok(())
+    }
 }
