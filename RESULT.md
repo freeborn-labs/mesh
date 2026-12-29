@@ -13,12 +13,14 @@ On macOS, these passed on 2026-12-29:
 - `cargo fmt --all -- --check`
 - `cargo check --workspace --locked`
 - `cargo test -p weave-crypto -p weave-proto -p weave-transport -p weave-tun -p weave-relay --locked` — 13 tests passed.
+- `cargo test -p mesh-daemon --locked` — 6 tests passed.
 - `cargo clippy -p weave-crypto -p weave-proto -p weave-transport -p weave-tun -p weave-relay -p mesh-cli --locked -- -D warnings`
+- `cargo clippy --workspace --locked -- -D warnings`
 - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`
 
 `cargo check --workspace --locked` also passed inside OrbStack's Linux `rust:1.91-bookworm` container.
 
-The full workspace test and Clippy runs are currently blocked by daemon/persistence work in `crates/mesh-daemon/src/main.rs`, which is being reviewed separately. `cargo test --workspace --locked` reported four daemon test failures: temporary-state paths under macOS `/var/folders` were rejected because `/var` is a symlink, and the affected dispatch/state assertions then failed. The CLI restart integration test also reported `daemon exited before accepting IPC`. `cargo clippy --workspace --locked -- -D warnings` reported three `needless_borrows_for_generic_args` errors at the daemon socket metadata/removal calls. These results are recorded as failures, not as successful workspace checks.
+The full workspace test command still fails at `crates/mesh-cli/tests/daemon_restart.rs`: the test sends `relay true`/`relay false`, while the CLI's `RelayMode` accepts `on`/`off`. The six daemon unit tests pass, the CLI code compiles, and workspace Clippy passes. This leaves one failing integration test with a test/CLI argument mismatch.
 
 The TLS tests assert that the configured provider contains only `X25519MLKEM768` and reject a classical `X25519`-only TLS peer in both client/server orientations.
 
