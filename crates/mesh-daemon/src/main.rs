@@ -169,16 +169,12 @@ async fn dispatch_with_network(
         "status" if request.value.is_none() => Response {
             ok: true,
             message: format!(
-                "daemon_ready; local_peer={}; mode={}; paired_peers={}; listener={}; sessions_active={}; transport_session={}",
+                "daemon_ready; local_peer={}; mode=direct; relay_preference={}; paired_peers={}; listener={}; sessions_active={}; transport_session={}",
                 network.as_ref().map_or_else(
                     || "unconfigured".into(),
                     |network| peer_id_string(network.identity.peer_id())
                 ),
-                if state.relay_enabled {
-                    "relay"
-                } else {
-                    "direct"
-                },
+                if state.relay_enabled { "on" } else { "off" },
                 state.paired_peers.len(),
                 network.as_ref().map_or_else(
                     || "disabled".into(),
@@ -226,33 +222,35 @@ async fn dispatch_with_network(
                 None => error("pair requires a 64-character hexadecimal PeerId"),
             }
         }
-        "relay" => match request.value.as_deref() {
-            Some("on") => {
-                let mut updated = state.clone();
-                updated.relay_enabled = true;
-                if persist_state(path, &updated).is_err() {
-                    return error("could not safely save Mesh state");
-                }
-                *state = updated;
-                Response {
+        "relay" => {
+            match request.value.as_deref() {
+                Some("on") => {
+                    let mut updated = state.clone();
+                    updated.relay_enabled = true;
+                    if persist_state(path, &updated).is_err() {
+                        return error("could not safely save Mesh state");
+                    }
+                    *state = updated;
+                    Response {
                     ok: true,
-                    message: "relay preference enabled; transport_session=not_started".into(),
+                    message: "relay preference enabled; data_mode=direct; transport_session=not_started".into(),
                 }
-            }
-            Some("off") => {
-                let mut updated = state.clone();
-                updated.relay_enabled = false;
-                if persist_state(path, &updated).is_err() {
-                    return error("could not safely save Mesh state");
                 }
-                *state = updated;
-                Response {
+                Some("off") => {
+                    let mut updated = state.clone();
+                    updated.relay_enabled = false;
+                    if persist_state(path, &updated).is_err() {
+                        return error("could not safely save Mesh state");
+                    }
+                    *state = updated;
+                    Response {
                     ok: true,
-                    message: "direct mode selected; transport_session=not_started".into(),
+                    message: "relay preference disabled; data_mode=direct; transport_session=not_started".into(),
                 }
+                }
+                _ => error("relay requires on or off"),
             }
-            _ => error("relay requires on or off"),
-        },
+        }
         _ => error("unsupported or invalid command"),
     }
 }
@@ -964,7 +962,7 @@ mod tests {
             &path,
         )
         .await;
-        assert!(direct.message.contains("mode=direct"));
+        assert!(direct.message.contains("mode=direct; relay_preference=off"));
         assert!(direct.message.contains("transport_session=not_started"));
 
         let relay = dispatch(
@@ -988,7 +986,7 @@ mod tests {
             &path,
         )
         .await;
-        assert!(status.message.contains("mode=relay"));
+        assert!(status.message.contains("mode=direct; relay_preference=on"));
         if let Some(parent) = path.parent() {
             let _ = fs::remove_dir_all(parent);
         }

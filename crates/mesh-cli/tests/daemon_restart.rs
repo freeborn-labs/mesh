@@ -121,11 +121,11 @@ fn cli_state_survives_daemon_restart() -> std::io::Result<()> {
     let mut daemon = start_daemon(&binary, &socket, &state)?;
     let restored = wait_for_cli(&socket, &mut daemon)?;
     let restored = String::from_utf8_lossy(&restored.stdout);
-    assert!(restored.contains("mode=relay"));
+    assert!(restored.contains("mode=direct; relay_preference=on"));
     assert!(restored.contains("paired_peers=1"));
     assert!(run_cli(&socket, &["relay", "off"])?.status.success());
     let direct = run_cli(&socket, &["status"])?;
-    assert!(String::from_utf8_lossy(&direct.stdout).contains("mode=direct"));
+    assert!(String::from_utf8_lossy(&direct.stdout).contains("mode=direct; relay_preference=off"));
     stop_daemon(&mut daemon)?;
 
     let _ = fs::remove_file(&socket);

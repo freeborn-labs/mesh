@@ -23,7 +23,7 @@ enum Command {
     Status,
     /// Add a peer's 32-byte Ed25519 PeerId as 64 hexadecimal characters.
     Pair { peer_id: String },
-    /// Select relay routing; direct mode is the default.
+    /// Set the local relay preference; daemon traffic stays direct.
     Relay { mode: RelayMode },
     /// Send one encrypted text message to an explicitly paired private peer.
     Send {
