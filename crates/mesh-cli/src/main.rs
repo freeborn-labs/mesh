@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -23,7 +23,13 @@ enum Command {
     /// Add a peer's 32-byte Ed25519 PeerId as 64 hexadecimal characters.
     Pair { peer_id: String },
     /// Select relay routing; direct mode is the default.
-    Relay { enabled: bool },
+    Relay { mode: RelayMode },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RelayMode {
+    On,
+    Off,
 }
 
 #[derive(Serialize)]
@@ -44,7 +50,13 @@ async fn main() -> Result<()> {
     let (command, value) = match &cli.command {
         Command::Status => ("status", None),
         Command::Pair { peer_id } => ("pair", Some(peer_id.as_str())),
-        Command::Relay { enabled } => ("relay", Some(if *enabled { "on" } else { "off" })),
+        Command::Relay { mode } => (
+            "relay",
+            Some(match mode {
+                RelayMode::On => "on",
+                RelayMode::Off => "off",
+            }),
+        ),
     };
     let path =
         std::env::var("FREEBORN_MESH_SOCKET").unwrap_or_else(|_| "/tmp/freeborn-meshd.sock".into());

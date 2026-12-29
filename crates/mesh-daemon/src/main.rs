@@ -181,8 +181,7 @@ fn load_state(path: &Path) -> std::io::Result<State> {
             "state path needs a parent",
         )
     })?;
-    fs::create_dir_all(parent)?;
-    secure_directory(parent)?;
+    ensure_private_parent(parent)?;
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
         Err(error) => Err(error),
@@ -213,8 +212,7 @@ fn persist_state(path: &Path, state: &State) -> std::io::Result<()> {
             "state path needs a parent",
         )
     })?;
-    fs::create_dir_all(parent)?;
-    secure_directory(parent)?;
+    ensure_private_parent(parent)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.file_type().is_file() {
@@ -264,15 +262,57 @@ fn persist_state(path: &Path, state: &State) -> std::io::Result<()> {
     result
 }
 
+fn ensure_private_parent(path: &Path) -> std::io::Result<()> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Mesh state parent contains a symlink or non-directory",
+                    ));
+                }
+                if current == path {
+                    verify_private_directory(&metadata)?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                create_private_directory(&current)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn secure_directory(path: &Path) -> std::io::Result<()> {
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)
+}
+
+#[cfg(unix)]
+fn verify_private_directory(metadata: &fs::Metadata) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Mesh state directory permissions are too broad",
+        ));
+    }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn secure_directory(_path: &Path) -> std::io::Result<()> {
+fn verify_private_directory(_metadata: &fs::Metadata) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -350,9 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = std::env::var_os("FREEBORN_MESH_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/freeborn-meshd.sock"));
-    if socket.exists() {
-        std::fs::remove_file(&socket)?;
-    }
+    prepare_socket_path(&socket).await?;
     let listener = UnixListener::bind(&socket)?;
     #[cfg(unix)]
     {
@@ -375,12 +413,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+async fn prepare_socket_path(socket: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(socket) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "Mesh socket path exists and is not a Unix socket",
+                ));
+            }
+            match UnixStream::connect(socket).await {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "another Mesh daemon is already listening on this socket",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(error) => return Err(error),
+            }
+            let current = std::fs::symlink_metadata(socket)?;
+            if !current.file_type().is_socket() || !same_file(&metadata, &current) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "Mesh socket path changed during startup",
+                ));
+            }
+            std::fs::remove_file(socket)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_file(first: &fs::Metadata, second: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    first.dev() == second.dev() && first.ino() == second.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_first: &fs::Metadata, _second: &fs::Metadata) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileTypeExt;
 
     fn temporary_state_path(label: &str) -> PathBuf {
-        std::env::temp_dir()
+        fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir())
             .join(format!(
                 "mesh-daemon-{label}-{}-{}",
                 std::process::id(),
@@ -477,8 +565,8 @@ mod tests {
 
     #[test]
     fn state_survives_restart_with_private_file_permissions() -> std::io::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("mesh-daemon-restart-{}", std::process::id()));
+        let directory = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("mesh-daemon-restart-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         let path = directory.join("state.json");
         let identity = Identity::from_seed([8; 32]);
@@ -510,10 +598,10 @@ mod tests {
 
     #[test]
     fn corrupt_or_invalid_state_is_rejected() -> std::io::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("mesh-daemon-corrupt-{}", std::process::id()));
+        let directory = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("mesh-daemon-corrupt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
-        fs::create_dir_all(&directory)?;
+        create_private_directory(&directory)?;
         let path = directory.join("state.json");
         fs::write(&path, b"{broken")?;
         assert!(load_state(&path).is_err());
@@ -552,6 +640,51 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         }
         assert!(load_state(&path).is_ok());
+        fs::remove_dir_all(directory)
+    }
+
+    #[test]
+    fn existing_parent_permissions_are_not_changed_and_symlink_is_rejected() -> std::io::Result<()>
+    {
+        let base = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("mesh-daemon-parent-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        let parent = base.join("existing");
+        fs::create_dir(&parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+            assert!(ensure_private_parent(&parent).is_err());
+            assert_eq!(fs::metadata(&parent)?.permissions().mode() & 0o777, 0o755);
+
+            let target = base.join("private-target");
+            create_private_directory(&target)?;
+            let link = base.join("linked-parent");
+            std::os::unix::fs::symlink(&target, &link)?;
+            assert!(ensure_private_parent(&link).is_err());
+            assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o700);
+        }
+        fs::remove_dir_all(base)
+    }
+
+    #[tokio::test]
+    async fn socket_setup_refuses_files_and_active_sockets() -> std::io::Result<()> {
+        let directory = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("mesh-daemon-socket-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        create_private_directory(&directory)?;
+        let file_path = directory.join("regular-file");
+        fs::write(&file_path, b"keep")?;
+        assert!(prepare_socket_path(&file_path).await.is_err());
+        assert_eq!(fs::read(&file_path)?, b"keep");
+
+        let socket_path = directory.join("active.sock");
+        let listener = UnixListener::bind(&socket_path)?;
+        assert!(prepare_socket_path(&socket_path).await.is_err());
+        assert!(fs::symlink_metadata(&socket_path)?.file_type().is_socket());
+        drop(listener);
         fs::remove_dir_all(directory)
     }
 }
