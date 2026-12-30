@@ -131,6 +131,10 @@ pub struct QuicTransport {
 }
 
 impl QuicTransport {
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"configuration changed");
+    }
+
     pub fn client(
         bind: SocketAddr,
         roots: rustls::RootCertStore,

@@ -187,6 +187,12 @@ async fn dispatch_with_network(
     path: &Path,
     network: Option<Arc<NetworkRuntime>>,
 ) -> Response {
+    {
+        let current = state.lock().await;
+        if current.operator_managed && current.paired_peers.is_empty() {
+            return error("operator policy invalid; networking suspended");
+        }
+    }
     if request.command == "send" {
         return dispatch_send(request.value.as_deref(), state, network).await;
     }
@@ -1670,8 +1676,29 @@ impl<R: AsyncReadExt + Unpin> ReadUntilNewline for R {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<()> {
+    let policy = std::env::var_os("FREEBORN_MESH_POLICY").map(PathBuf::from);
+    let mut initial = true;
+    loop {
+        // Dropping the runtime joins all tasks, including detached session readers,
+        // before any replacement listener or route becomes available.
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(serve(policy.as_deref(), initial))?;
+        drop(runtime);
+        initial = false;
+    }
+}
+
+fn policy_changed(path: &Path, current: &State) -> bool {
+    match load_policy(path) {
+        Ok(next) => {
+            next.paired_peers != current.paired_peers || next.relay_enabled != current.relay_enabled
+        }
+        Err(_) => !current.paired_peers.is_empty(),
+    }
+}
+
+async fn serve(policy: Option<&Path>, initial: bool) -> Result<()> {
     let socket = std::env::var_os("FREEBORN_MESH_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/freeborn-meshd.sock"));
@@ -1683,15 +1710,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     }
     let saved_path = state_path();
-    let saved_state = match std::env::var_os("FREEBORN_MESH_POLICY") {
-        Some(path) => load_policy(Path::new(&path))?,
+    let saved_state = match policy {
+        Some(path) if initial => load_policy(path)?,
+        Some(path) => load_policy(path).unwrap_or_else(|_| State {
+            operator_managed: true,
+            ..Default::default()
+        }),
         None => load_state(&saved_path)?,
     };
     let relay_enabled = saved_state.relay_enabled;
     let paired_peers = saved_state.paired_peers.clone();
     let state = Arc::new(Mutex::new(saved_state));
     let path = Arc::new(saved_path);
-    let network = load_network_runtime(&paired_peers).await?;
+    let disabled = policy.is_some() && paired_peers.is_empty();
+    let certificate = std::env::var_os("FREEBORN_MESH_TLS_CERT").map(PathBuf::from);
+    let cert_version = || {
+        certificate
+            .as_ref()
+            .and_then(|path| fs::metadata(path).ok())
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                (m.ino(), m.modified().ok())
+            })
+    };
+    let loaded_cert = cert_version();
+    let network = if disabled {
+        None
+    } else {
+        load_network_runtime(&paired_peers).await?
+    };
     if relay_enabled {
         let network = network
             .as_ref()
@@ -1706,8 +1753,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         tokio::spawn(run_incoming(Arc::clone(network), Arc::clone(&state)));
     }
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = tokio::select! {
+            biased;
+            _=tick.tick()=>{
+                let changed = match policy {
+                    Some(file) => policy_changed(file, &*state.lock().await),
+                    None => false,
+                };
+                if changed || (!disabled && loaded_cert != cert_version()) {
+                    if let Some(runtime) = &network {
+                        if let Some(relay) = &runtime.relay {
+                            relay.client.close();
+                        }
+                        if let Some(listener) = &runtime.quic_listener {
+                            listener.close();
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    return Ok(());
+                }
+                continue;
+            }
+            accepted=listener.accept()=>accepted?,
+        };
         let state = Arc::clone(&state);
         let path = Arc::clone(&path);
         let network = network.clone();
@@ -2050,6 +2121,28 @@ mod tests {
             };
             persist_state(&path, &state)?;
             let loaded = load_policy(&path)?;
+            assert!(!policy_changed(&path, &loaded));
+            let empty = State {
+                operator_managed: true,
+                ..Default::default()
+            };
+            assert!(policy_changed(&path, &empty));
+            fs::write(&path, b"invalid")?;
+            assert!(policy_changed(&path, &loaded));
+            assert!(!policy_changed(&path, &empty));
+            assert!(
+                !dispatch(
+                    Request {
+                        command: "relay".into(),
+                        value: Some("off".into())
+                    },
+                    &Mutex::new(empty),
+                    &path
+                )
+                .await
+                .ok
+            );
+            persist_state(&path, &state)?;
             assert_eq!(loaded.paired_peers, state.paired_peers);
             if let Some(old) = previous {
                 let locked = Mutex::new(loaded);
