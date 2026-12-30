@@ -21,15 +21,20 @@ pub fn mtu_for_transport(kind: TransportKind) -> u16 {
 
 pub fn create_device(
     name: &str,
-    ipv4: &str,
+    address: &str,
     prefix_len: u8,
     kind: TransportKind,
 ) -> io::Result<AsyncDevice> {
-    DeviceBuilder::new()
-        .name(name)
-        .ipv4(ipv4, prefix_len, None)
-        .mtu(mtu_for_transport(kind))
-        .build_async()
+    let builder = DeviceBuilder::new().name(name);
+    match address
+        .parse::<std::net::IpAddr>()
+        .map_err(io::Error::other)?
+    {
+        std::net::IpAddr::V4(ip) => builder.ipv4(ip, prefix_len, None),
+        std::net::IpAddr::V6(ip) => builder.ipv6(ip, prefix_len),
+    }
+    .mtu(mtu_for_transport(kind))
+    .build_async()
 }
 
 #[derive(Debug, Error)]
