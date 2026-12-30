@@ -41,6 +41,7 @@ struct Response {
 
 #[derive(Clone, Default)]
 struct State {
+    operator_managed: bool,
     paired_peers: HashSet<String>,
     relay_enabled: bool,
     last_session: Option<SessionStatus>,
@@ -142,6 +143,7 @@ impl TryFrom<SavedState> for State {
             ));
         }
         Ok(Self {
+            operator_managed: false,
             paired_peers: saved.paired_peers,
             relay_enabled: saved.relay_enabled,
             last_session: None,
@@ -189,6 +191,9 @@ async fn dispatch_with_network(
         return dispatch_send(request.value.as_deref(), state, network).await;
     }
     let mut state = state.lock().await;
+    if state.operator_managed && matches!(request.command.as_str(), "pair" | "relay") {
+        return error("operator policy controls pairing and relay mode");
+    }
     match request.command.as_str() {
         "status" if request.value.is_none() => {
             let last_session = match network.as_ref() {
@@ -199,7 +204,10 @@ async fn dispatch_with_network(
                 ok: true,
                 message: format!(
                     "daemon_ready; tun_address={}; local_peer={}; mode={}; relay_preference={}; paired_peers={}; listener={}; sessions_active={}; transport_session={}",
-                    network.as_ref().and_then(|n|n.tun_local_address).map_or_else(||"disabled".into(),|ip|ip.to_string()),
+                    network
+                        .as_ref()
+                        .and_then(|n| n.tun_local_address)
+                        .map_or_else(|| "disabled".into(), |ip| ip.to_string()),
                     network.as_ref().map_or_else(
                         || "unconfigured".into(),
                         |network| peer_id_string(network.identity.peer_id())
@@ -1408,6 +1416,20 @@ fn peer_id_string(peer_id: PeerId) -> String {
     peer_id.0.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn load_policy(path: &Path) -> Result<State> {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "operator policy requires an absolute path"
+    );
+    let mut state = load_state(path)?;
+    anyhow::ensure!(
+        !state.paired_peers.is_empty(),
+        "missing or empty operator policy"
+    );
+    state.operator_managed = true;
+    Ok(state)
+}
+
 fn load_state(path: &Path) -> std::io::Result<State> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -1632,7 +1654,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     }
     let saved_path = state_path();
-    let saved_state = load_state(&saved_path)?;
+    let saved_state = match std::env::var_os("FREEBORN_MESH_POLICY") {
+        Some(path) => load_policy(Path::new(&path))?,
+        None => load_state(&saved_path)?,
+    };
     let relay_enabled = saved_state.relay_enabled;
     let paired_peers = saved_state.paired_peers.clone();
     let state = Arc::new(Mutex::new(saved_state));
@@ -1966,6 +1991,45 @@ mod tests {
         assert!(!sessions.lock().await.contains_key("peer"));
     }
 
+    #[tokio::test]
+    async fn operator_policy_replaces_pairings_and_blocks_local_edits() -> Result<()> {
+        let path = temporary_state_path("operator");
+        assert!(load_policy(&path).is_err());
+        let mut previous = None;
+        for seed in [41, 42] {
+            let peer = peer_id_string(Identity::from_seed([seed; 32]).peer_id());
+            let state = State {
+                paired_peers: HashSet::from([peer.clone()]),
+                relay_enabled: true,
+                ..Default::default()
+            };
+            persist_state(&path, &state)?;
+            let loaded = load_policy(&path)?;
+            assert_eq!(loaded.paired_peers, state.paired_peers);
+            if let Some(old) = previous {
+                let locked = Mutex::new(loaded);
+                for (command, value) in [("pair", old), ("relay", "off".into())] {
+                    assert!(
+                        !dispatch(
+                            Request {
+                                command: command.into(),
+                                value: Some(value)
+                            },
+                            &locked,
+                            &path
+                        )
+                        .await
+                        .ok
+                    );
+                }
+                assert!(load_policy(&path)?.relay_enabled);
+            }
+            previous = Some(peer);
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
     #[test]
     fn state_survives_restart_with_private_file_permissions() -> std::io::Result<()> {
         let directory = fs::canonicalize(std::env::temp_dir())?
@@ -1980,6 +2044,7 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let state = State {
+            operator_managed: false,
             paired_peers: HashSet::from([peer]),
             relay_enabled: true,
             last_session: None,
