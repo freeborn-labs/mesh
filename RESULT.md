@@ -91,7 +91,7 @@ Separate internal OrbStack runs with two peers and one relay passed for auto4 an
 
 ## Live policy and local certificate refresh
 
-The local readiness run passed formatting, workspace check, 36 tests, strict Clippy and rustdoc. The locked offline Linux build passed. In an internal three-container OrbStack run, a paired auto4 TCP echo succeeded before policy replacement. Removing the active peer produced zero active sessions and an allowlist rejection. Malformed policy suspended IPC operations and removed the wvtun0 route. Restoring the original policy produced another authenticated relay acknowledgement with the same daemon PID. Recovery can take tens of seconds.
+The local readiness run passed formatting, workspace check, 36 tests, strict Clippy and rustdoc. The locked offline Linux build passed. In an internal three-container OrbStack run, a paired auto4 TCP echo succeeded before policy replacement. Removing the active peer produced zero active sessions and an allowlist rejection. Malformed policy suspended IPC operations and removed the wvtun0 route. Restoring the original policy produced another authenticated relay acknowledgement with the same daemon PID. The original recovery delay is measured below.
 
 A separate direct QUIC run on port 443 succeeded before and after renewing a helper-generated certificate with the original trust file. A rustls TCP client using the original trust anchor matched the served leaf bytes to the new file. The daemon PID and private key stayed unchanged. A mismatched key prevented renewal and left the certificate intact. These were temporary live harnesses.
 
@@ -102,6 +102,17 @@ Quinn datagrams protect the hop to the relay. They do not provide peer replay pr
 A four-container OrbStack test removed B from A while an established TCP connection from A to C carried matching echoes across the change. A then rejected B, suspended networking for malformed policy and recovered after valid policy returned. A separate five-container test used the local operator helper to replace B with fresh D in one policy write. A retained the TCP connection to C, refused B locally and received an authenticated relay acknowledgement from D with observed X25519MLKEM768. No process restart or public egress was required. Both tests used automatic IPv4 over an internal bridge. The temporary containers were removed. The locked Linux build, 36 Rust tests, formatting, strict Clippy, rustdoc and `python3 -B -m unittest test_operator_policy` passed.
 
 For a future datagram version, prefer evaluating an established end-to-end packet protocol with built-in replay protection inside the relay. Require authenticated capability and version agreement bound to the paired Noise session, disable early data, specify a packet size budget and test duplicate, reordered, lost and previous-session packets. Existing v1 peers must keep ordered delivery. A hop-only Quinn datagram cannot supply end-to-end replay protection.
+
+## Relay recovery measurements
+
+On an internal three-container OrbStack network, the same timing harness measured elapsed host monotonic time to the first authenticated relay text acknowledgement. It polled daemon status with a 100 ms delay between attempts. Times include container command overhead. The policy timer started immediately before restoring a valid file after confirming suspension and TUN removal. The crash timer started after forcibly stopping the peer daemon, immediately before launching it again.
+
+| Scenario | Before (5889e19) | Updated run 1 | Updated run 2 |
+| --- | ---: | ---: | ---: |
+| Restore policy | 29.427 s | 1.026 s | 0.908 s |
+| Restart after abrupt termination | 30.436 s | 5.577 s | 5.385 s |
+
+The second updated run also received an acknowledgement after eight seconds without application traffic. Each run verified an IPv4 TUN echo and direct-field rejection in relay mode. The timing samples are local observations, not a recovery guarantee. Shorter idle detection adds keepalive traffic and can cause reconnects during sustained loss. The relay change does not shorten direct transport timeouts. See TRANSPORT_POLICY.md for the proposed managed distribution, recovery authority and datagram decisions.
 
 ## Remaining gaps
 
