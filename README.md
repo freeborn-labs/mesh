@@ -26,7 +26,7 @@ freeborn-mesh send <peer-id-hex> "hello" --address <private-address:443> --serve
 freeborn-mesh status
 ```
 
-Noise XX authenticates both Ed25519 identities and encrypts the text. TLS certificate pinning authenticates the transport endpoint. QUIC status reports the hybrid-only provider policy; the current Quinn API does not expose its negotiated group. TLS/TCP status reports the group observed on the established rustls connection.
+Noise XX authenticates both Ed25519 identities and encrypts the text. TLS certificate pinning authenticates the transport endpoint. QUIC and TLS/TCP status require an observed X25519MLKEM768 group. Quinn 0.11.12 exposes it via the internal `__rustls-post-quantum-test` feature. Recheck the accessor and relay handshake tests before upgrading. Earlier OrbStack results below reflect the previous build.
 
 ## Self-hosted QUIC relay
 

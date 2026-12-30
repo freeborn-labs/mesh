@@ -315,6 +315,10 @@ mod tests {
             tokio::spawn(async move {
                 loop {
                     let link = server.accept().await?;
+                    assert_eq!(
+                        link.negotiated_key_exchange_group().await,
+                        Some(rustls::NamedGroup::X25519MLKEM768)
+                    );
                     let hub = Arc::clone(&hub);
                     let token = token.clone();
                     tokio::spawn(async move { handle_peer(link, hub, token).await });
@@ -349,6 +353,12 @@ mod tests {
         .await
         .context("second QUIC relay connect timed out")??;
         let first = first_task.await??;
+        for link in [&first, &second] {
+            assert_eq!(
+                link.negotiated_key_exchange_group().await,
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
+        }
         let initiator = Arc::new(Identity::from_seed([41; 32]));
         let responder = Arc::new(Identity::from_seed([42; 32]));
         let responder_expected = initiator.peer_id();

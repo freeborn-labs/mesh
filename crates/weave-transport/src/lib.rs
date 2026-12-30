@@ -309,6 +309,16 @@ struct QuicLink {
 
 #[async_trait]
 impl Link for QuicLink {
+    async fn negotiated_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        // Quinn's internal accessor assumes the TLS handshake has completed.
+        let data = self
+            .connection
+            .handshake_data()?
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .ok()?;
+        Some(data.negotiated_key_exchange_group)
+    }
+
     fn kind(&self) -> TransportKind {
         TransportKind::Quic
     }
