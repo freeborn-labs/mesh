@@ -1427,7 +1427,7 @@ fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
             .add(certificate)
             .context("invalid relay certificate")?;
     }
-    let client = QuicTransport::client(
+    let client = QuicTransport::relay_client(
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         roots,
         name,
@@ -1798,7 +1798,10 @@ async fn serve(policy: Option<&Path>, initial: bool) -> Result<()> {
                         if let Some(listener) = &runtime.quic_listener {
                             listener.close();
                         }
-                        tokio::task::yield_now().await;
+                        if relay_enabled && let Some(relay) = &runtime.relay {
+                            stop_relay_workers(runtime).await;
+                            relay.client.drain().await;
+                        }
                     }
                     return Ok(());
                 }
