@@ -97,6 +97,12 @@ A separate direct QUIC run on port 443 succeeded before and after renewing a hel
 
 Quinn datagrams protect the hop to the relay. They do not provide peer replay protection across an opaque relay. Snow's stateless API takes an explicit u64 nonce on both reads and writes. Interoperability decisions still include capability negotiation, a distinct peer datagram security context, authenticated sequence encoding, replay window and reset rules on reconnect, and handling packets larger than the smaller hop's datagram budget after relay encapsulation. No custom cryptography was added.
 
+## Selective relay membership
+
+A four-container OrbStack test removed B from A while an established TCP connection from A to C carried matching echoes across the change. A then rejected B, suspended networking for malformed policy and recovered after valid policy returned. A separate five-container test used the local operator helper to replace B with fresh D in one policy write. A retained the TCP connection to C, refused B locally and received an authenticated relay acknowledgement from D with observed X25519MLKEM768. No process restart or public egress was required. Both tests used automatic IPv4 over an internal bridge. The temporary containers were removed. The locked Linux build, 36 Rust tests, formatting, strict Clippy, rustdoc and `python3 -B -m unittest test_operator_policy` passed.
+
+For a future datagram version, prefer evaluating an established end-to-end packet protocol with built-in replay protection inside the relay. Require authenticated capability and version agreement bound to the paired Noise session, disable early data, specify a packet size budget and test duplicate, reordered, lost and previous-session packets. Existing v1 peers must keep ordered delivery. A hop-only Quinn datagram cannot supply end-to-end replay protection.
+
 ## Remaining gaps
 
 - Manual or automatic IPv4 and automatic IPv6 are separate modes. The new auto6 tests cover address mapping, spoofed sources, unknown destinations and collisions.

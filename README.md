@@ -48,11 +48,24 @@ Set `FREEBORN_MESH_POLICY` to an absolute file path in a private directory (0700
 {"version":1,"paired_peers":["<64 lowercase hex digits>"],"relay_enabled":true}
 ```
 
-The file replaces local pairing and mode preferences while configured. Missing, malformed or empty peer lists prevent startup. Local pair and relay commands cannot edit policy. Atomically replace the private file to change membership. The daemon polls every 500 ms. On a change it drops all sessions and rebuilds listeners and routes, including routes for retained peers. IPC can briefly disconnect. Missing, malformed or empty replacement policy suspends networking until valid policy returns. A configuration that parses but cannot start networking can exit the daemon. Stop the daemon for immediate shutdown. Removing the environment variable restores local preferences. The operator controls the host and distribution channel.
+The file replaces local pairing and mode preferences while configured. Missing, malformed or empty peer lists prevent startup. Local pair and relay commands cannot edit policy. Atomically replace the private file to change membership. The daemon polls every 500 ms. Valid membership changes within relay mode preserve retained sessions and update automatic routes. Direct mode changes, mode transitions, invalid policies and local certificate changes rebuild the networking runtime. IPC can briefly disconnect. Missing, malformed or empty replacement policy suspends networking until valid policy returns. A configuration that parses but cannot start networking can exit the daemon. Stop the daemon for immediate shutdown. Removing the environment variable restores local preferences. The operator controls the host and distribution channel.
+
+### Local operator enrollment
+
+The optional operator helper uses Python 3 and PyNaCl. Use a trusted private directory and independently verify each public ID before adding it. The helper edits an existing version 1 policy and preserves its relay setting. Each write replaces one file atomically. Other writers must coordinate separately.
+
+```sh
+python3 operator_policy.py /private/new-node/seed --peer-id
+python3 operator_policy.py /private/mesh/policy --add "$NEW_ID"
+python3 operator_policy.py /private/mesh/policy --remove "$OLD_ID" --add "$NEW_ID"
+python3 operator_policy.py /private/mesh/policy --remove "$OLD_ID"
+```
+
+These are separate operations. Removing the final peer suspends networking. For suspected compromise isolate the affected device and revoke its ID everywhere immediately. Provision an independent seed and TLS key on a trusted host using a fresh directory. Verify the new ID independently and replace direct TLS trust files and manual routes separately. Use the combined operation when the verified replacement is ready. Never use certificate renewal to recover from a compromised key. There is no fleet-wide transaction or hosted enrollment authority.
 
 ## Packet delivery
 
-Packets to an unmapped address or without an active authenticated route are dropped. All encrypted peer application packets use the reliable QUIC stream to preserve Noise message ordering; datagram packet forwarding, managed enrollment, and production lifecycle controls remain unimplemented.
+Packets to an unmapped address or without an active authenticated route are dropped. All encrypted peer application packets use the reliable QUIC stream to preserve Noise message ordering; unordered end-to-end packet delivery and centralized enrollment remain unimplemented.
 
 ## Build and checks
 
