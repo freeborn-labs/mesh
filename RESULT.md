@@ -73,9 +73,19 @@ Four OrbStack containers ran on `weave-multipath-proof`, an internal bridge netw
 
 Peer A configured routes for B at `10.240.0.2` and C at `10.240.0.3`; B and C each configured A at `10.240.0.1`. Status reported two active authenticated QUIC relay sessions on A, one on B and one on C, all with `kex=X25519MLKEM768 evidence=provider-restricted`. A TCP client sent an 18-byte test message to B's TUN address and received an exact echo (`ack=matched`), then repeated the exchange through C's TUN address with the same result. The relay forwarded opaque Noise-encrypted peer traffic. This verifies destination-based selection across two active paired peers, address validation and bidirectional TUN delivery without a default route or public traffic.
 
+## Automatic IPv6 and operator revocation proof
+
+At `05b359d`, a locked offline Linux workspace build ran on OrbStack. Two peers and a token-free relay used an internal bridge (172.30.212.0/24). Peers had only NET_ADMIN and access to /dev/net/tun. The relay had all capabilities dropped. A's IPv4 routing table contained only the internal subnet.
+
+Each peer loaded the other's Ed25519 ID from private operator policy. Both reported one authenticated relay session with `kex=X25519MLKEM768 evidence=observed`. A text acknowledgement succeeded. A TCP connection from A to B's automatic IPv6 address on port 41000 returned the exact 10 bytes sent. After restarting A with B replaced by a third identity, A retained its IPv6 address, showed zero sessions and refused a send to B with exit 2 and a local allowlist error. This tests startup replacement only. The temporary containers and network were removed.
+
+## Packet transport decision
+
+Snow's ordered `TransportState` advances implicit counters. A missing QUIC datagram would leave the next ciphertext out of sequence. Snow also offers stateless transport, but requires caller-supplied nonces. The current wire format and relay do not negotiate a separate datagram session or provide replay handling. Before changing delivery, agree on a versioned packet transport with a reviewed library handling independent packet authentication and replay protection, relay forwarding and MTU limits. Keep the ordered stream until loss, duplication and reordering tests pass.
+
 ## Remaining gaps
 
-- Manual IPv4 and automatic IPv6 are separate modes. The new auto6 tests cover address mapping, spoofed sources, unknown destinations and collisions. No live IPv6 TUN run has been performed.
+- Manual IPv4 and automatic IPv6 are separate modes. The new auto6 tests cover address mapping, spoofed sources, unknown destinations and collisions.
 - Operator policy tests cover replacement on reload and refusal of CLI changes. Distribution and revocation on running devices require external coordination.
 - Both loopback QUIC relay tests checked the negotiated group at both ends. The earlier container runs used the previous build.
 - Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
