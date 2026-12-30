@@ -846,7 +846,7 @@ async fn run_relay_text_send(
         match decode_relay_text(&payload) {
             Some(RelayTextPacket::Ack { id: acknowledged }) if acknowledged == id => {
                 return Ok(
-                    "authenticated peer session route=relay transport=quic kex=X25519MLKEM768 ack=received"
+                    "authenticated peer session route=relay transport=quic kex=X25519MLKEM768 evidence=observed ack=received"
                         .to_owned(),
                 );
             }
@@ -1063,7 +1063,6 @@ fn session_key_exchange(session: &PeerSession) -> Option<(&'static str, &'static
         (TransportKind::TlsTcp, Some(rustls::NamedGroup::X25519MLKEM768)) => {
             Some(("X25519MLKEM768", "observed"))
         }
-        (TransportKind::Quic, None) => Some(("X25519MLKEM768", "provider-restricted")),
         (TransportKind::Quic, Some(rustls::NamedGroup::X25519MLKEM768)) => {
             Some(("X25519MLKEM768", "observed"))
         }

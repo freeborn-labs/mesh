@@ -78,7 +78,7 @@ Peer A configured routes for B at `10.240.0.2` and C at `10.240.0.3`; B and C ea
 - TUN peer routes are manually configured and IPv4-only; automatic address assignment and IPv6 routing are not implemented.
 - Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
 - Managed relay enrollment, credential issuance/revocation, persistence, and production lifecycle controls are not implemented. Self-hosting has no Freeborn account or credential dependency; the optional token is operator supplied.
-- Quinn does not expose the negotiated key exchange group through the current API. QUIC status reports the hybrid-only provider policy rather than claiming to observe the group. TLS/TCP status reports the group observed in the established rustls connection.
+- QUIC and TLS/TCP status require an observed X25519MLKEM768 group. Quinn 0.11.12 exposes it via the internal `__rustls-post-quantum-test` feature. Recheck the accessor and relay handshake tests before upgrading. Earlier OrbStack results below reflect the previous build.
 - No background QUIC upgrade, production relay enrollment, GUI integration, or deployment has been demonstrated.
 - The proof uses temporary self-signed certificates and a private container network; certificate issuance, device enrollment, and operation across public networks remain out of scope.
 
