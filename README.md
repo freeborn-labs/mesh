@@ -2,7 +2,7 @@
 
 Early development. This repository is not usable as a product and has no production service.
 
-The Rust workspace separates reusable `weave-*` protocol crates from `mesh-*` product crates. Current code includes binary frame parsing, Noise IK/XX handshakes, hybrid-only TLS 1.3 over QUIC and TCP, authenticated daemon sessions, a TUN packet path, an in-memory relay, and local Unix-socket IPC. Address selection, certificate provisioning, and deployment remain manual.
+The Rust workspace separates reusable `weave-*` protocol crates from `mesh-*` product crates. Current code includes binary frame parsing, Noise IK/XX handshakes, hybrid-only TLS 1.3 over QUIC and TCP, authenticated daemon sessions, a TUN packet path, an in-memory relay, and local Unix-socket IPC. IPv4 address selection, certificate provisioning, and deployment remain manual.
 
 ## Workspace
 
@@ -26,7 +26,7 @@ freeborn-mesh send <peer-id-hex> "hello" --address <private-address:443> --serve
 freeborn-mesh status
 ```
 
-Noise XX authenticates both Ed25519 identities and encrypts the text. TLS certificate pinning authenticates the transport endpoint. QUIC and TLS/TCP status require an observed X25519MLKEM768 group. Quinn 0.11.12 exposes it via the internal `__rustls-post-quantum-test` feature. Recheck the accessor and relay handshake tests before upgrading. Earlier OrbStack results below reflect the previous build.
+Noise XX authenticates both Ed25519 identities and encrypts the text. TLS certificate pinning authenticates the transport endpoint. QUIC and TLS/TCP status require an observed X25519MLKEM768 group. Quinn 0.11.12 exposes it via the internal `__rustls-post-quantum-test` feature. Recheck the accessor and relay handshake tests before upgrading.
 
 ## Self-hosted QUIC relay
 
@@ -34,7 +34,21 @@ Run `weave-relay` with `WEAVE_RELAY_CERT` and `WEAVE_RELAY_KEY`; set `WEAVE_RELA
 
 For daemon relay mode, configure `FREEBORN_MESH_RELAY_ADDRESS`, `FREEBORN_MESH_RELAY_SERVER_NAME`, and `FREEBORN_MESH_RELAY_CERT` on each peer; `FREEBORN_MESH_RELAY_TOKEN` is optional and is operator supplied. Pair the remote Ed25519 PeerId on both daemons, then run `freeborn-mesh relay on`. Relay mode refuses direct address and certificate fields and does not fall back to direct connections. To attach a Linux TUN interface, set `FREEBORN_MESH_TUN_ADDRESS` and `FREEBORN_MESH_TUN_PEER_ROUTES`, using comma-separated `peer-id=IPv4` entries inside the TUN subnet. Each daemon lists the other peer's TUN address; packets are sent only to the authenticated session mapped to their destination. The daemon checks that outgoing packets use its local TUN source and incoming packets use the paired peer source and local destination.
 
-TUN route entries are explicit and IPv4-only. Packets to an unmapped address or without an active authenticated route are dropped. All encrypted peer application packets use the reliable QUIC stream to preserve Noise message ordering; datagram packet forwarding, managed enrollment, and production lifecycle controls remain unimplemented.
+For automatic IPv6 routes set `FREEBORN_MESH_TUN_ADDRESS=auto6` on each peer and omit `FREEBORN_MESH_TUN_PEER_ROUTES`. Restart after pairing. Check `freeborn-mesh status` for the local address. Each daemon uses the first 64 bits of the BLAKE3 hash of each raw PeerId in `fd46:7265:6562:1::/64`. Avoid subnet overlap. Addresses are stable across networks and collisions stop startup. Choose one address family per interface.
+
+## Operator provisioning
+
+Set `FREEBORN_MESH_POLICY` to an absolute file path in a private directory (0700, file 0600). Use a trusted configuration channel to install the following JSON with the placeholder replaced by a verified remote Ed25519 PeerId. Configure both peers.
+
+```json
+{"version":1,"paired_peers":["<64 lowercase hex digits>"],"relay_enabled":true}
+```
+
+The file replaces local pairing and mode preferences while configured. Missing, malformed or empty peer lists prevent startup. Local pair and relay commands cannot edit policy. Replace the file and restart to change membership. Stop the daemon to revoke all access. Removing the environment variable restores local preferences. The operator controls the host and distribution channel.
+
+## Packet delivery
+
+Packets to an unmapped address or without an active authenticated route are dropped. All encrypted peer application packets use the reliable QUIC stream to preserve Noise message ordering; datagram packet forwarding, managed enrollment, and production lifecycle controls remain unimplemented.
 
 ## Build and checks
 
