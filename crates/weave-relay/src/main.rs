@@ -87,12 +87,15 @@ async fn handle_peer(
     }
     let slot = bind.header.routing_id;
     let (peer_id, mut incoming) = hub.register(slot).await?;
-    if tokio::time::timeout(std::time::Duration::from_secs(10), hub.wait_for_pair(slot))
-        .await
-        .is_err()
-    {
+    // A bound peer must wait for the acknowledgement before sending data.
+    let paired = tokio::select! {
+        _ = link.recv_reliable_frame()=>false,
+        _ = hub.wait_for_pair(slot)=>true,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(9))=>false,
+    };
+    if !paired {
         hub.unregister(slot, peer_id).await;
-        bail!("timed out waiting for the paired relay peer");
+        bail!("relay bind ended before the pair was ready");
     }
     let acknowledgement = Frame::new(MessageType::RelayBind, slot, 0, Vec::new()).encode()?;
     if let Err(error) = link.send_reliable_frame(&acknowledgement).await {
@@ -381,11 +384,30 @@ mod tests {
         };
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certs[0].clone())?;
-        let client = Arc::new(QuicTransport::client(
+        let client = Arc::new(QuicTransport::relay_client(
             "127.0.0.1:0".parse()?,
             roots,
             "localhost",
         )?);
+        let abandoned_client = Arc::clone(&client);
+        let abandoned_token = token.clone();
+        let abandoned = tokio::spawn(async move {
+            abandoned_client
+                .connect_relay(address, [9; 8], abandoned_token.as_deref())
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !hub.slots.lock().await.contains_key(&[9; 8]) {
+                tokio::task::yield_now().await;
+            }
+            abandoned.abort();
+            let _ = abandoned.await;
+            while hub.slots.lock().await.contains_key(&[9; 8]) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("abandoned relay bind did not release its slot")?;
         let first_client = Arc::clone(&client);
         let first_token = token.clone();
         let first_task = tokio::spawn(async move {
