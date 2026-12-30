@@ -33,6 +33,11 @@ def git_output(*args: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--ci",
+        action="store_true",
+        help="run build checks for CI without requiring a clean tracked branch",
+    )
+    parser.add_argument(
         "--allow-dirty",
         action="store_true",
         help="run build checks even when the worktree has local changes",
@@ -40,42 +45,49 @@ def main() -> int:
     args = parser.parse_args()
 
     failures = 0
-    print("Freeborn PR readiness checks (read-only; does not push or merge)")
+    mode = "CI" if args.ci else "local"
+    print(f"Freeborn PR readiness checks ({mode}; read-only; does not push or merge)")
 
-    try:
-        branch = git_output("branch", "--show-current")
-        upstream = git_output("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-        ahead_behind = git_output("rev-list", "--left-right", "--count", f"{upstream}...HEAD")
-        behind, ahead = (int(part) for part in ahead_behind.split())
-        print(f"[PASS] branch={branch}, upstream={upstream}, behind={behind}, ahead={ahead}")
-        if ahead or behind:
-            print("[FAIL] branch and upstream differ; synchronize before requesting review")
+    if args.ci:
+        print("[SKIP] branch/upstream and clean-worktree checks are local-only")
+    else:
+        try:
+            branch = git_output("branch", "--show-current")
+            upstream = git_output("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+            ahead_behind = git_output(
+                "rev-list", "--left-right", "--count", f"{upstream}...HEAD"
+            )
+            behind, ahead = (int(part) for part in ahead_behind.split())
+            print(f"[PASS] branch={branch}, upstream={upstream}, behind={behind}, ahead={ahead}")
+            if ahead or behind:
+                print("[FAIL] branch and upstream differ; synchronize before requesting review")
+                failures += 1
+        except (RuntimeError, ValueError) as error:
+            print(f"[FAIL] branch/upstream status: {error}")
             failures += 1
-    except (RuntimeError, ValueError) as error:
-        print(f"[FAIL] branch/upstream status: {error}")
-        failures += 1
 
-    try:
-        changes = git_output("status", "--porcelain")
-        if changes and not args.allow_dirty:
-            print("[FAIL] worktree is not clean (use --allow-dirty to run checks anyway)")
-            print(changes)
+        try:
+            changes = git_output("status", "--porcelain")
+            if changes and not args.allow_dirty:
+                print("[FAIL] worktree is not clean (use --allow-dirty to run checks anyway)")
+                print(changes)
+                failures += 1
+            elif changes:
+                print("[WARN] worktree has changes; continuing because --allow-dirty was set")
+            else:
+                print("[PASS] worktree is clean")
+        except RuntimeError as error:
+            print(f"[FAIL] worktree status: {error}")
             failures += 1
-        elif changes:
-            print("[WARN] worktree has changes; continuing because --allow-dirty was set")
-        else:
-            print("[PASS] worktree is clean")
-    except RuntimeError as error:
-        print(f"[FAIL] worktree status: {error}")
-        failures += 1
 
+    cargo_mode = [] if args.ci else ["--offline"]
     checks = [
         ("format", ["cargo", "fmt", "--all", "--", "--check"]),
-        ("workspace check", ["cargo", "check", "--workspace", "--locked", "--offline"]),
-        ("workspace tests", ["cargo", "test", "--workspace", "--locked", "--offline"]),
+        ("workspace check", ["cargo", "check", "--workspace", "--locked", *cargo_mode]),
+        ("workspace tests", ["cargo", "test", "--workspace", "--locked", *cargo_mode]),
         (
             "strict clippy",
-            ["cargo", "clippy", "--workspace", "--locked", "--offline", "--", "-D", "warnings"],
+            ["cargo", "clippy", "--workspace", "--locked", *cargo_mode, "--", "-D", "warnings"],
         ),
         (
             "rustdoc",
@@ -87,7 +99,7 @@ def main() -> int:
                 "--workspace",
                 "--no-deps",
                 "--locked",
-                "--offline",
+                *cargo_mode,
             ],
         ),
     ]

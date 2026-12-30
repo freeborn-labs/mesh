@@ -7,7 +7,7 @@ Thanks for helping with Freeborn Mesh and Weave. Keep changes focused and explai
 - Search existing issues and pull requests for related work.
 - Keep the change small enough to review.
 - Run `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo test --workspace`, and `cargo clippy --workspace -- -D warnings`.
-- Run `python3 PR_ready.py` from the repository root for the locked, offline readiness checks. It also verifies that the current branch tracks an upstream with no ahead/behind commits and that the worktree is clean. It does not push or merge. Use `python3 PR_ready.py --allow-dirty` only when you intentionally want the build checks to run with local changes present.
+- Run `python3 PR_ready.py` from the repository root for the locked, offline readiness checks. It also verifies that the current branch tracks an upstream with no ahead/behind commits and that the worktree is clean. GitHub Actions runs the same Rust checks with `python3 PR_ready.py --ci`, where dependencies may be downloaded and local branch/worktree checks are skipped. The script does not push or merge. Use `python3 PR_ready.py --allow-dirty` only when you intentionally want the local build checks to run with changes present.
 - Describe the behavior tested and include relevant command output or logs with secrets removed.
 - Call out changes to protocol negotiation, cryptographic dependencies, wire formats, or security assumptions.
 
