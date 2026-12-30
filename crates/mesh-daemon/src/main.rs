@@ -741,10 +741,14 @@ async fn run_relay_session(
         }
     });
     let (commands, mut command_receiver) = mpsc::channel(8);
-    sessions
-        .lock()
-        .await
-        .insert(peer_text.clone(), commands.clone());
+    {
+        let mut routes = sessions.lock().await;
+        if *stop.borrow() {
+            receiver.abort();
+            return;
+        }
+        routes.insert(peer_text.clone(), commands.clone());
+    }
     let mut sequence = 0_u64;
     loop {
         tokio::select! {
@@ -1010,7 +1014,11 @@ async fn handle_incoming_link(
         }
     };
     let peer_id_text = peer_id_string(session.peer_id());
-    if !state.lock().await.paired_peers.contains(&peer_id_text) {
+    let allowed = {
+        let state = state.lock().await;
+        !state.relay_enabled && state.paired_peers.contains(&peer_id_text)
+    };
+    if !allowed {
         tracing::debug!(peer = %peer_id_text, "unpaired peer rejected");
         return;
     }
@@ -1189,24 +1197,29 @@ async fn load_network_runtime(paired: &HashSet<String>) -> Result<Option<Arc<Net
     };
     let listener = TlsTcpTransport::server(tcp_listener, certificates, key)?;
     let relay = load_relay_runtime()?;
-    let (tun, tun_local_address, tun_peer_routes) =
-        if std::env::var("FREEBORN_MESH_TUN_ADDRESS").as_deref() == Ok("auto6") {
-            if std::env::var_os("FREEBORN_MESH_TUN_PEER_ROUTES").is_some() {
-                anyhow::bail!("auto6 cannot use manual routes");
-            }
-            let local = auto_address(identity.peer_id());
-            let routes = auto_routes(local, paired)?;
-            let device = create_device("wvtun0", &local.to_string(), 64, TransportKind::Quic)?;
-            (Some(Arc::new(device)), Some(local), routes)
+    let (tun, tun_local_address, tun_peer_routes) = if let Ok(mode @ ("auto4" | "auto6")) =
+        std::env::var("FREEBORN_MESH_TUN_ADDRESS").as_deref()
+    {
+        if std::env::var_os("FREEBORN_MESH_TUN_PEER_ROUTES").is_some() {
+            anyhow::bail!("automatic addressing cannot use manual routes");
+        }
+        let (local, prefix) = if mode == "auto4" {
+            (auto_ipv4(identity.peer_id()), 16)
         } else {
-            let config = load_tun_device()?;
-            let routes = load_tun_peer_routes(config.as_ref().map(|(_, a, p)| (*a, *p)))?;
-            if config.is_some() && routes.is_empty() {
-                anyhow::bail!("manual TUN requires peer routes");
-            }
-            let local = config.as_ref().map(|(_, a, _)| IpAddr::V4(*a));
-            (config.map(|(device, _, _)| Arc::new(device)), local, routes)
+            (auto_address(identity.peer_id()), 64)
         };
+        let routes = auto_routes(local, paired)?;
+        let device = create_device("wvtun0", &local.to_string(), prefix, TransportKind::Quic)?;
+        (Some(Arc::new(device)), Some(local), routes)
+    } else {
+        let config = load_tun_device()?;
+        let routes = load_tun_peer_routes(config.as_ref().map(|(_, a, p)| (*a, *p)))?;
+        if config.is_some() && routes.is_empty() {
+            anyhow::bail!("manual TUN requires peer routes");
+        }
+        let local = config.as_ref().map(|(_, a, _)| IpAddr::V4(*a));
+        (config.map(|(device, _, _)| Arc::new(device)), local, routes)
+    };
     Ok(Some(Arc::new(NetworkRuntime {
         identity,
         listener: Arc::new(listener),
@@ -1224,6 +1237,13 @@ async fn load_network_runtime(paired: &HashSet<String>) -> Result<Option<Arc<Net
     })))
 }
 
+fn auto_ipv4(peer: PeerId) -> IpAddr {
+    let digest = blake3::hash(&peer.0);
+    let host = u16::from_be_bytes([digest.as_bytes()[0], digest.as_bytes()[1]]) % 65534 + 1;
+    let [hi, lo] = host.to_be_bytes();
+    [10, 240, hi, lo].into()
+}
+
 fn auto_address(peer: PeerId) -> IpAddr {
     let mut bytes = [
         0xfd, 0x46, 0x72, 0x65, 0x65, 0x62, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1237,7 +1257,12 @@ fn auto_routes(local: IpAddr, paired: &HashSet<String>) -> Result<HashMap<String
     paired
         .iter()
         .map(|peer| {
-            let address = auto_address(parse_peer_id(peer).context("invalid paired peer")?);
+            let id = parse_peer_id(peer).context("invalid paired peer")?;
+            let address = if local.is_ipv4() {
+                auto_ipv4(id)
+            } else {
+                auto_address(id)
+            };
             if !seen.insert(address) {
                 anyhow::bail!("duplicate automatic TUN address");
             }
@@ -1351,6 +1376,10 @@ fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
         .context("FREEBORN_MESH_RELAY_ADDRESS is required")?
         .parse()
         .context("invalid FREEBORN_MESH_RELAY_ADDRESS")?;
+    anyhow::ensure!(
+        is_private_or_local(address.ip()) && address.port() != 0,
+        "relay must use a local or private endpoint"
+    );
     let name = name.context("FREEBORN_MESH_RELAY_SERVER_NAME is required")?;
     let certificate = certificate.context("FREEBORN_MESH_RELAY_CERT is required")?;
     if name.is_empty() || name.len() > 253 {
@@ -1833,6 +1862,22 @@ mod tests {
             packet_source(&packet),
             Some(Ipv4Addr::new(10, 240, 0, 1).into())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn auto4_routes_only_known_hosts() -> Result<()> {
+        let local = auto_ipv4(Identity::from_seed([8; 32]).peer_id());
+        let peer = Identity::from_seed([9; 32]).peer_id();
+        let id = peer_id_string(peer);
+        let paired = HashSet::from([id.clone()]);
+        let routes = auto_routes(local, &paired)?;
+        assert_eq!(routes[&id], auto_ipv4(peer));
+        assert!(auto_routes(routes[&id], &paired).is_err());
+        let IpAddr::V4(ip) = routes[&id] else {
+            unreachable!()
+        };
+        assert!(ipv4_in_prefix(ip, Ipv4Addr::new(10, 240, 0, 0), 16));
         Ok(())
     }
 
