@@ -83,9 +83,15 @@ Each peer loaded the other's Ed25519 ID from private operator policy. Both repor
 
 Snow's ordered `TransportState` advances implicit counters. A missing QUIC datagram would leave the next ciphertext out of sequence. Snow also offers stateless transport, but requires caller-supplied nonces. The current wire format and relay do not negotiate a separate datagram session or provide replay handling. Before changing delivery, agree on a versioned packet transport with a reviewed library handling independent packet authentication and replay protection, relay forwarding and MTU limits. Keep the ordered stream until loss, duplication and reordering tests pass.
 
+## Local core follow-up
+
+The workspace passed formatting, locked check, 36 tests, strict Clippy and rustdoc. The Linux build passed offline. A relay regression test saturated the queue, verified ordered delivery after capacity returned and rejected stale slot traffic. Pending stream reads now survive other relay events. Failed pairing timeouts release the slot.
+
+Separate internal OrbStack runs with two peers and one relay passed for auto4 and auto6. Both showed observed X25519MLKEM768 on each peer, text acknowledgement, a matching 10-byte TCP echo and local rejection of the removed peer after restart. The auto4 run also rejected direct endpoint fields with exit 2. A further auto4 run used certificates from provision_local.py and checked private permissions and seed length. The harness supplied separate peer identity seeds for that run. No public network or deployment was used.
+
 ## Remaining gaps
 
-- Manual IPv4 and automatic IPv6 are separate modes. The new auto6 tests cover address mapping, spoofed sources, unknown destinations and collisions.
+- Manual or automatic IPv4 and automatic IPv6 are separate modes. The new auto6 tests cover address mapping, spoofed sources, unknown destinations and collisions.
 - Operator policy tests cover replacement on reload and refusal of CLI changes. Distribution and revocation on running devices require external coordination.
 - Both loopback QUIC relay tests checked the negotiated group at both ends. The earlier container runs used the previous build.
 - Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
