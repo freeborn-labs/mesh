@@ -1,39 +1,56 @@
-# Freeborn Core
+# Freeborn Mesh
 
-Freeborn Core is the Rust foundation for Freeborn's private mesh. This repository is at an early proof stage.
+Early development. This repository is not usable as a product and has no production service.
 
-## Current goal
+The Rust workspace separates reusable `weave-*` protocol crates from `mesh-*` product crates. Current code includes binary frame parsing, Noise IK/XX handshakes, hybrid-only TLS 1.3 over QUIC and TCP, authenticated daemon sessions, a TUN packet path, an in-memory relay, and local Unix-socket IPC. Address selection, certificate provisioning, and deployment remain manual.
 
-The first proof runs two local `mesh-proto` processes. It sends a text message and file, constrains TLS to the hybrid `X25519MLKEM768` group, and refuses a peer that offers only classical key exchange. It does not use public discovery or relays.
+## Workspace
 
-See [RESULT.md](RESULT.md) for the observed implementation and verification status. Claims there describe what has actually been run.
+- `weave-crypto`: Noise handshakes, Ed25519/X25519 identities, key cleanup.
+- `weave-proto`: 12-byte header, postcard control messages, bounded parsing.
+- `weave-transport`: QUIC primary and TLS 1.3 TCP fallback.
+- `weave-tun`: Linux TUN device and encrypted packet routing.
+- `weave-relay`: RAM-only ephemeral-slot forwarding.
+- `mesh-daemon`: local Unix-socket service.
+- `mesh-cli`: `freeborn-mesh` client for the daemon.
 
-## Development
+## Local authenticated peer proof
 
-Install a current stable Rust toolchain with Cargo. Build and run the checks from the repository root:
+To enable a daemon listener, provide a private 32-byte identity seed and TLS certificate/key, then set `FREEBORN_MESH_LISTEN` to a loopback, private, or link-local address. The daemon refuses public listener and peer addresses. QUIC listens on UDP and TLS/TCP on port 443; set `FREEBORN_MESH_QUIC=off` to disable QUIC and exercise TCP recovery. Keep the seed and key readable only by the daemon account.
+
+Pair a peer's Ed25519 PeerId locally, then send a text message over an explicitly pinned TLS certificate:
 
 ```sh
-cargo fmt --check
+freeborn-mesh pair <peer-id-hex>
+freeborn-mesh send <peer-id-hex> "hello" --address <private-address:443> --server-name <tls-name> --peer-certificate <peer-certificate.pem>
+freeborn-mesh status
+```
+
+Noise XX authenticates both Ed25519 identities and encrypts the text. TLS certificate pinning authenticates the transport endpoint. QUIC status reports the hybrid-only provider policy; the current Quinn API does not expose its negotiated group. TLS/TCP status reports the group observed on the established rustls connection.
+
+## Self-hosted QUIC relay
+
+Run `weave-relay` with `WEAVE_RELAY_CERT` and `WEAVE_RELAY_KEY`; set `WEAVE_RELAY_LISTEN` to a loopback, private, or link-local address. Self-hosted operation needs no token or Freeborn account. An operator can optionally require `WEAVE_RELAY_TOKEN` with at least 32 bytes. The relay holds two peers per ephemeral slot in RAM and forwards opaque frames. It waits for both peers before acknowledging a slot, so the first Noise handshake frame is not lost.
+
+For daemon relay mode, configure `FREEBORN_MESH_RELAY_ADDRESS`, `FREEBORN_MESH_RELAY_SERVER_NAME`, and `FREEBORN_MESH_RELAY_CERT` on each peer; `FREEBORN_MESH_RELAY_TOKEN` is optional and is operator supplied. Pair the remote Ed25519 PeerId on both daemons, then run `freeborn-mesh relay on`. Relay mode refuses direct address and certificate fields and does not fall back to direct connections. To attach a Linux TUN interface, set `FREEBORN_MESH_TUN_ADDRESS` and `FREEBORN_MESH_TUN_PEER_ROUTES`, using comma-separated `peer-id=IPv4` entries inside the TUN subnet. Each daemon lists the other peer's TUN address; packets are sent only to the authenticated session mapped to their destination. The daemon checks that outgoing packets use its local TUN source and incoming packets use the paired peer source and local destination.
+
+TUN route entries are explicit and IPv4-only. Packets to an unmapped address or without an active authenticated route are dropped. All encrypted peer application packets use the reliable QUIC stream to preserve Noise message ordering; datagram packet forwarding, managed enrollment, and production lifecycle controls remain unimplemented.
+
+## Build and checks
+
+Requires Rust 1.91 or newer.
+
+```sh
+cargo fmt --all -- --check
+cargo check --workspace
 cargo test --workspace
+cargo clippy --workspace -- -D warnings
 ```
 
-Run the listener and sender in separate terminals:
+See [RESULT.md](RESULT.md) for observed checks and remaining integration gaps. The standalone desktop prototype is under `apps/mesh-gui` and is not part of the seven-crate workspace.
 
-```sh
-cargo run -- listen /tmp/freeborn-peer.addr /tmp/freeborn-received.bin
-cargo run -- send /tmp/freeborn-peer.addr ./path/to/file
-```
+## Contributing and security
 
-To check rejection, start another listener and run `cargo run -- classical-probe /tmp/freeborn-peer.addr` in a second terminal. The demonstration uses a local loopback socket.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing. Report security issues as described in [SECURITY.md](SECURITY.md).
 
-## Project status
-
-This is experimental software. The initial proof is for local development and is not a production security assessment.
-
-## Contributing
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Please report security issues privately as described in [SECURITY.md](SECURITY.md).
-
-This project is licensed under the GNU Affero General Public License, version 3 or later. See [LICENSE](LICENSE) and [LICENSE-EXCEPTIONS.md](LICENSE-EXCEPTIONS.md).
-
-The Freeborn name and logo are not licensed under the AGPL.
+The workspace is licensed under AGPL-3.0-or-later, with the additional permission in [LICENSE-EXCEPTIONS.md](LICENSE-EXCEPTIONS.md). The Freeborn name and logo are not licensed under the AGPL.

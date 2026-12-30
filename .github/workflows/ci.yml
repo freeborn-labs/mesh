@@ -15,7 +15,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Test workspace
-        run: cargo test --workspace
+      - name: Run PR readiness checks
+        run: python3 PR_ready.py --ci

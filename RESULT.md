@@ -1,9 +1,85 @@
-# Week-one mesh proof status
+# Stage 1 implementation results
 
-The initial `freeborn-core` binary uses iroh 1.7 with local-only endpoint configuration (`RelayMode::Disabled`) and a rustls AWS-LC provider whose only key exchange group is `X25519MLKEM768`. A successful TLS handshake from this endpoint therefore can only use that hybrid group.
+## Scope
 
-iroh 1.7 exposes `Connection::key_exchange_group()` only as a crate-private method. The application cannot print or inspect the negotiated group directly. This proof relies on the provider's single-group restriction and successful connection. The classical compatibility probe configures its provider with `X25519` only and is expected to fail against the hybrid-only listener.
+The Rust workspace now has seven crates under `crates/`: `weave-proto`, `weave-crypto`, `weave-transport`, `weave-tun`, `weave-relay`, `mesh-daemon`, and `mesh-cli`. The old desktop UI remains under `apps/mesh-gui` outside the workspace.
 
-Validation on 2026-12-29: `cargo build --locked` passed. Two local processes completed a hybrid-only handshake, transferred the text `hello from Freeborn mesh` and a fixture file, and the received file matched the input byte for byte. A separate peer configured with `X25519` only was rejected with `NoKxGroupsInCommon`. Both endpoints had only `X25519MLKEM768` configured for the successful transfer, so a successful handshake establishes use of that group. iroh does not expose the negotiated group through its public API, so the binary cannot print an independently observed group value.
+The protocol crate implements the 12-byte common header, stream length prefix, size limits, packet decoding, and malformed-input rejection. The crypto crate implements Ed25519 peer identities, signed bindings to X25519 static keys, Noise IK/XX, and authenticated encryption. The transport crate configures TLS 1.3 with AWS-LC and only `X25519MLKEM768`. A reusable `PeerSession` authenticates Noise identities and carries encrypted messages over the daemon's QUIC or TLS/TCP listener. The daemon and CLI persist local pairing and mode state and report the most recent authenticated peer session. Relay mode uses an operator's QUIC relay and refuses direct endpoint fields or silent direct fallback. TUN routes now map IPv4 destinations to explicitly configured paired peers and validate source and destination addresses on both directions.
 
-The initial smoke run failed because the listener had not registered the ALPN. The endpoint now registers `freeborn/mesh-proto/0.1`; the successful transfer and rejection checks were rerun afterward.
+## Checks
+
+The prior full workspace run passed on 2026-12-29:
+
+- `cargo fmt --all -- --check`
+- `cargo check --workspace --locked --offline`
+- `cargo test --workspace --locked --offline` — 25 tests passed, including daemon restart, Noise-encrypted relay forwarding, and QUIC recovery selection.
+- `cargo clippy --workspace --locked --offline -- -D warnings`
+- `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked --offline`
+- `cargo test --locked -p weave-relay quic_relay_authenticates -- --nocapture` — passed inside an OrbStack Linux container.
+- The ignored Linux TUN smoke test passed inside an ephemeral OrbStack container with all capabilities dropped, then only `NET_ADMIN` and `MKNOD` added.
+
+The latest workspace checks after relay/TUN integration passed:
+
+- `cargo fmt --all -- --check`
+- `cargo check --workspace --locked --offline`
+- `cargo test --workspace --locked --offline` — 29 tests passed, including relay bind waiting for the second peer, token and no-token relay paths, paired Noise identities, direct-field refusal, and daemon restart.
+- `cargo clippy --workspace --locked --offline -- -D warnings`
+- `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked --offline`
+- Linux binaries built in an OrbStack `rust:1.91-bookworm` builder with the locked dependency set.
+
+After the reconnect cleanup fix, the complete gate passed again: formatting, workspace check, all 32 workspace tests (including the new stale-session cleanup regression), strict Clippy, rustdoc with warnings denied, and `git diff --check`.
+
+The TLS tests assert that the configured provider contains only `X25519MLKEM768` and reject a classical `X25519`-only TLS peer in both client/server orientations.
+
+## Relay disconnect and reconnect lifecycle
+
+Relay session cleanup now removes a peer route only when the map still points to the exact command channel owned by that session. This prevents a delayed disconnect cleanup from deleting a newly reconnected session's route after relay mode is toggled off and back on. A focused regression test simulates old-session cleanup after a replacement route has been installed and confirms the replacement survives; normal cleanup still removes its own route. Relay workers remain cancellation-driven and retry failed connections after a short delay.
+
+The multi-peer TUN route update adds `FREEBORN_MESH_TUN_PEER_ROUTES` as comma-separated `PeerId=IPv4` entries. Routes must use unique private unicast addresses in the configured TUN subnet and may not use the local interface address, subnet address, or broadcast address. Egress packets must use the local TUN source and match a configured destination; inbound packets must use the mapped peer source and target the local TUN address. Unmapped packets and packets without an authenticated active route are dropped. Focused daemon tests cover two destinations, unknown destinations, local source checks, inbound source/destination checks, duplicate addresses, out-of-subnet addresses, and broadcast rejection.
+
+## Isolated proof runner
+
+Two separate OrbStack containers on a private bridge network (`172.31.242.2` and `172.31.242.3`) ran the `mesh-proto` acceptance binary. Each had its own Ed25519 seed and TLS certificate. The peers pinned each other's TLS certificate and expected Ed25519 PeerId, completed mutual TLS 1.3 and Noise XX identity-binding checks, exchanged and acknowledged text, then transferred a 262,144-byte file. The receiver verified the BLAKE3 digest and a host-side byte comparison passed.
+
+Both proof endpoints read the negotiated key-exchange group from their established rustls session and logged `auth=mutual-tls kex=X25519MLKEM768 e2ee=noise_xx`. The TLS provider has only that group enabled. The file BLAKE3 was `11775a6d76250b3d47d313d5f2d634528b0e5001c48de716f50f54577a68dcb9`. The received file's SHA-256 was `a17100ccfb5bac883e6bac368e40a993a7e8b9b944cff6a4d3673a4717072efd`.
+
+The first harness attempts exposed a wrong command-line count and a test certificate marked as a CA; both were corrected before the successful rerun. This is a live transport/crypto acceptance proof, separate from unit tests.
+
+## Daemon peer-session proof
+
+Two distinct OrbStack containers (`weave-daemon-proof-a` at `172.31.243.2` and `weave-daemon-proof-b` at `172.31.243.3`) on a private bridge network ran the Linux daemon and CLI. They used separate private Ed25519 seeds, pinned each other's temporary TLS certificate, and had each other in their persisted pairing allowlists. This exercised the shared `PeerSession` path in the daemon, not the standalone proof runner.
+
+With QUIC enabled on both containers, text send returned `authenticated peer=… transport=quic kex=X25519MLKEM768 evidence=provider-restricted route=direct ack=received`; both daemon status responses reported the same authenticated peer and transport. With QUIC disabled on B, the next send recovered over TCP/443 and returned `transport=tls-tcp kex=X25519MLKEM768 evidence=observed route=direct ack=received`; B's status reported the TCP session. A send to `8.8.8.8:443` was refused as a public address before any connection attempt. Logs contain peer/session metadata and message byte counts, not message plaintext.
+
+The QUIC KEX label describes the configured hybrid-only provider; Quinn does not expose the negotiated group through the current API. The TCP fallback label is read from the established rustls connection. This was a direct, private-container proof; no public traffic or relay was used.
+
+## QUIC relay proof
+
+The end-to-end relay test ran inside an OrbStack Linux container using loopback only. Two independent QUIC client endpoints authenticated with the operator-supplied test token and bound the same ephemeral slot through the relay. One endpoint sent a `RelayForward` frame containing Noise-encrypted payload; the other received that unchanged frame and successfully decrypted the payload. The relay process handled only the outer frame type and slot and did not read the encrypted content. No host route or public network traffic was involved.
+
+## Three-node relay and TUN proof
+
+Three OrbStack containers ran on `weave-stage1-internal`, an `--internal` network at `172.31.251.0/24`: peer A at `172.31.251.2`, peer B at `172.31.251.3`, and relay C at `172.31.251.4`. The peer containers used separate Ed25519 seeds and TLS certificates. A and B were mutually paired by Ed25519 PeerId, pinned the relay certificate, and enabled relay mode without a token. Both daemon status responses reported the authenticated other peer, `transport=quic`, `route=relay`, and `kex=X25519MLKEM768 evidence=provider-restricted`.
+
+An encrypted text request was acknowledged over the live daemon relay sessions. A second send carrying direct address and certificate options was rejected while relay mode was enabled. There was no direct fallback. The relay's slot is derived from the sorted peer IDs and held only in memory; it sees outer framing and forwards opaque peer ciphertext.
+
+The same sessions carried a TCP echo across the paired Linux TUN devices. Peer A connected to peer B's TUN address `10.240.0.2:41000`; the returned 33-byte payload matched exactly. A and B ran with only `CAP_NET_ADMIN` and `CAP_MKNOD` (`CapEff=0x08001000`) to create/configure `/dev/net/tun`; relay C had no capabilities (`CapEff=0`). The internal network and each container's route table had no default route. Only the internal `172.31.251.0/24` and TUN `10.240.0.0/24` routes were present, so the proof did not route through the host or public internet.
+
+The first live relay attempt exposed a race where the first peer could send its initial Noise frame before the second peer joined. The relay now waits for both peer registrations before acknowledging either bind. A dedicated unit test covers that readiness behavior, and the three-node run passed after the fix.
+
+## Multi-peer TUN proof
+
+Four OrbStack containers ran on `weave-multipath-proof`, an internal bridge network at `172.31.252.0/24`: peer A at `.2`, peer B at `.3`, peer C at `.5`, and relay at `.4`. The network had no default route. The peer containers had only `CAP_NET_ADMIN` and `CAP_MKNOD` (`CapEff=0x08001000`); the relay had no added capabilities. Each peer used a distinct Ed25519 seed and TLS identity. The relay used a dedicated test root CA and a separately signed server certificate. An earlier self-signed CA-as-leaf certificate was rejected by rustls with `CaUsedAsEndEntity`; replacing it with the separate root and leaf made the authenticated sessions succeed.
+
+Peer A configured routes for B at `10.240.0.2` and C at `10.240.0.3`; B and C each configured A at `10.240.0.1`. Status reported two active authenticated QUIC relay sessions on A, one on B and one on C, all with `kex=X25519MLKEM768 evidence=provider-restricted`. A TCP client sent an 18-byte test message to B's TUN address and received an exact echo (`ack=matched`), then repeated the exchange through C's TUN address with the same result. The relay forwarded opaque Noise-encrypted peer traffic. This verifies destination-based selection across two active paired peers, address validation and bidirectional TUN delivery without a default route or public traffic.
+
+## Remaining gaps
+
+- TUN peer routes are manually configured and IPv4-only; automatic address assignment and IPv6 routing are not implemented.
+- Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
+- Managed relay enrollment, credential issuance/revocation, persistence, and production lifecycle controls are not implemented. Self-hosting has no Freeborn account or credential dependency; the optional token is operator supplied.
+- Quinn does not expose the negotiated key exchange group through the current API. QUIC status reports the hybrid-only provider policy rather than claiming to observe the group. TLS/TCP status reports the group observed in the established rustls connection.
+- No background QUIC upgrade, production relay enrollment, GUI integration, or deployment has been demonstrated.
+- The proof uses temporary self-signed certificates and a private container network; certificate issuance, device enrollment, and operation across public networks remain out of scope.
+
+The initial iroh-based hybrid handshake note was superseded by this custom rustls/Noise implementation. The feature branch and review PR contain the implementation; no deployment was performed.
