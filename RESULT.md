@@ -89,10 +89,18 @@ The workspace passed formatting, locked check, 36 tests, strict Clippy and rustd
 
 Separate internal OrbStack runs with two peers and one relay passed for auto4 and auto6. Both showed observed X25519MLKEM768 on each peer, text acknowledgement, a matching 10-byte TCP echo and local rejection of the removed peer after restart. The auto4 run also rejected direct endpoint fields with exit 2. A further auto4 run used certificates from provision_local.py and checked private permissions and seed length. The harness supplied separate peer identity seeds for that run. No public network or deployment was used.
 
+## Live policy and local certificate refresh
+
+The local readiness run passed formatting, workspace check, 36 tests, strict Clippy and rustdoc. The locked offline Linux build passed. In an internal three-container OrbStack run, a paired auto4 TCP echo succeeded before policy replacement. Removing the active peer produced zero active sessions and an allowlist rejection. Malformed policy suspended IPC operations and removed the wvtun0 route. Restoring the original policy produced another authenticated relay acknowledgement with the same daemon PID. Recovery can take tens of seconds.
+
+A separate direct QUIC run on port 443 succeeded before and after renewing a helper-generated certificate with the original trust file. A rustls TCP client using the original trust anchor matched the served leaf bytes to the new file. The daemon PID and private key stayed unchanged. A mismatched key prevented renewal and left the certificate intact. These were temporary live harnesses.
+
+Quinn datagrams protect the hop to the relay. They do not provide peer replay protection across an opaque relay. Snow's stateless API takes an explicit u64 nonce on both reads and writes. Interoperability decisions still include capability negotiation, a distinct peer datagram security context, authenticated sequence encoding, replay window and reset rules on reconnect, and handling packets larger than the smaller hop's datagram budget after relay encapsulation. No custom cryptography was added.
+
 ## Remaining gaps
 
 - Manual or automatic IPv4 and automatic IPv6 are separate modes. The new auto6 tests cover address mapping, spoofed sources, unknown destinations and collisions.
-- Operator policy tests cover replacement on reload and refusal of CLI changes. Distribution and revocation on running devices require external coordination.
+- Operator policy tests cover replacement on reload and refusal of CLI changes. Policy distribution across devices still requires external coordination.
 - Both loopback QUIC relay tests checked the negotiated group at both ends. The earlier container runs used the previous build.
 - Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
 - Managed relay enrollment, credential issuance/revocation, persistence, and production lifecycle controls are not implemented. Self-hosting has no Freeborn account or credential dependency; the optional token is operator supplied.

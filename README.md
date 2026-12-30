@@ -16,7 +16,7 @@ The Rust workspace separates reusable `weave-*` protocol crates from `mesh-*` pr
 
 ## Local authenticated peer proof
 
-For local tests with OpenSSL 3 or newer, run `python3 provision_local.py /absolute/private/path/node-a peer-a.test` with an existing trusted parent directory outside the checkout. The helper creates a new directory containing a 32-byte `seed`, `key.pem` and a self-signed 30-day `cert.pem`. It refuses existing destinations. Use separate directories for each node. Only distribute the certificate, and verify the PeerId independently. Renew certificates before expiry while preserving the seed.
+For local tests with OpenSSL 3 or newer, run `python3 provision_local.py /absolute/private/path/node-a peer-a.test` with an existing trusted parent directory outside the checkout. The helper creates a new directory containing a 32-byte `seed`, `key.pem` and a self-signed 30-day `cert.pem`. It refuses existing destinations. Use separate directories for each node. Only distribute the certificate, and verify the PeerId independently. Run `python3 provision_local.py --refresh /absolute/private/path/node-a` to renew a helper-generated .test leaf for 30 days. This preserves the private key, subject and identity seed. A changed local TLS certificate inode or modification time triggers daemon reload. This does not rotate compromised keys, update remote trust files or reload the separate relay process.
 
 To enable a daemon listener, provide a private 32-byte identity seed and TLS certificate/key, then set `FREEBORN_MESH_LISTEN` to a loopback, private, or link-local address. The daemon refuses public listener and peer addresses. QUIC listens on UDP and TLS/TCP on port 443; set `FREEBORN_MESH_QUIC=off` to disable QUIC and exercise TCP recovery. Keep the seed and key readable only by the daemon account.
 
@@ -36,9 +36,9 @@ Run `weave-relay` with `WEAVE_RELAY_CERT` and `WEAVE_RELAY_KEY`; set `WEAVE_RELA
 
 For daemon relay mode, configure `FREEBORN_MESH_RELAY_ADDRESS`, `FREEBORN_MESH_RELAY_SERVER_NAME`, and `FREEBORN_MESH_RELAY_CERT` on each peer; `FREEBORN_MESH_RELAY_TOKEN` is optional and is operator supplied. Pair the remote Ed25519 PeerId on both daemons, then run `freeborn-mesh relay on`. Relay mode refuses direct address and certificate fields and does not fall back to direct connections. To attach a Linux TUN interface, set `FREEBORN_MESH_TUN_ADDRESS` and `FREEBORN_MESH_TUN_PEER_ROUTES`, using comma-separated `peer-id=IPv4` entries inside the TUN subnet. Each daemon lists the other peer's TUN address; packets are sent only to the authenticated session mapped to their destination. The daemon checks that outgoing packets use its local TUN source and incoming packets use the paired peer source and local destination.
 
-For automatic IPv4 routes set `FREEBORN_MESH_TUN_ADDRESS=auto4` and omit manual routes. The daemon maps the first two BLAKE3 digest bytes of each PeerId as a big-endian integer modulo 65534 plus one into `10.240.0.0/16`. Check for overlap before enabling it. Use explicit routes or automatic IPv6 if identities collide. Restart after pairing.
+For automatic IPv4 routes set `FREEBORN_MESH_TUN_ADDRESS=auto4` and omit manual routes. The daemon maps the first two BLAKE3 digest bytes of each PeerId as a big-endian integer modulo 65534 plus one into `10.240.0.0/16`. Check for overlap before enabling it. Use explicit routes or automatic IPv6 if identities collide. Restart after interactive pairing.
 
-For automatic IPv6 routes set `FREEBORN_MESH_TUN_ADDRESS=auto6` on each peer and omit `FREEBORN_MESH_TUN_PEER_ROUTES`. Restart after pairing. Check `freeborn-mesh status` for the local address. Each daemon uses the first 64 bits of the BLAKE3 hash of each raw PeerId in `fd46:7265:6562:1::/64`. Avoid subnet overlap. Addresses are stable across networks and collisions stop startup. Choose one address family per interface.
+For automatic IPv6 routes set `FREEBORN_MESH_TUN_ADDRESS=auto6` on each peer and omit `FREEBORN_MESH_TUN_PEER_ROUTES`. Restart after interactive pairing. Check `freeborn-mesh status` for the local address. Each daemon uses the first 64 bits of the BLAKE3 hash of each raw PeerId in `fd46:7265:6562:1::/64`. Avoid subnet overlap. Addresses are stable across networks and collisions stop startup. Choose one address family per interface.
 
 ## Operator provisioning
 
@@ -48,7 +48,7 @@ Set `FREEBORN_MESH_POLICY` to an absolute file path in a private directory (0700
 {"version":1,"paired_peers":["<64 lowercase hex digits>"],"relay_enabled":true}
 ```
 
-The file replaces local pairing and mode preferences while configured. Missing, malformed or empty peer lists prevent startup. Local pair and relay commands cannot edit policy. Replace the file and restart to change membership. Stop the daemon to revoke all access. Removing the environment variable restores local preferences. The operator controls the host and distribution channel.
+The file replaces local pairing and mode preferences while configured. Missing, malformed or empty peer lists prevent startup. Local pair and relay commands cannot edit policy. Atomically replace the private file to change membership. The daemon polls every 500 ms. On a change it drops all sessions and rebuilds listeners and routes, including routes for retained peers. IPC can briefly disconnect. Missing, malformed or empty replacement policy suspends networking until valid policy returns. A configuration that parses but cannot start networking can exit the daemon. Stop the daemon for immediate shutdown. Removing the environment variable restores local preferences. The operator controls the host and distribution channel.
 
 ## Packet delivery
 
