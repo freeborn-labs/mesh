@@ -15,7 +15,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UnixListener, UnixStream},
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{Mutex, RwLock, mpsc, oneshot},
 };
 use weave_crypto::Identity;
 use weave_proto::PeerId;
@@ -71,11 +71,11 @@ struct NetworkRuntime {
     active_sessions: Arc<AtomicUsize>,
     relay: Option<Arc<RelayRuntime>>,
     relay_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
-    relay_workers: Mutex<HashMap<String, watch::Sender<bool>>>,
+    relay_workers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     last_session: Arc<Mutex<Option<SessionStatus>>>,
     tun: Option<Arc<TunDevice>>,
     tun_local_address: Option<IpAddr>,
-    tun_peer_routes: Arc<HashMap<String, IpAddr>>,
+    tun_peer_routes: Arc<RwLock<HashMap<String, IpAddr>>>,
     tun_dispatcher_started: AtomicBool,
 }
 
@@ -578,11 +578,14 @@ async fn start_relay_workers(
         let Some(peer_id) = parse_peer_id(&peer_text) else {
             continue;
         };
-        let tun_peer_address = network.tun_peer_routes.get(&peer_text).copied();
-        let (stop_sender, stop_receiver) = watch::channel(false);
-        workers.insert(peer_text.clone(), stop_sender);
-        tokio::spawn(run_relay_worker(RelayWorker {
-            peer_text,
+        let tun_peer_address = network
+            .tun_peer_routes
+            .read()
+            .await
+            .get(&peer_text)
+            .copied();
+        let task = tokio::spawn(run_relay_worker(RelayWorker {
+            peer_text: peer_text.clone(),
             local_peer,
             remote_peer: peer_id,
             identity: Arc::clone(&network.identity),
@@ -593,18 +596,57 @@ async fn start_relay_workers(
             tun: network.tun.clone(),
             tun_local_address: network.tun_local_address,
             tun_peer_address,
-            stop: stop_receiver,
         }));
+        workers.insert(peer_text, task);
     }
     Ok(())
 }
 
 async fn stop_relay_workers(network: &NetworkRuntime) {
-    let workers = std::mem::take(&mut *network.relay_workers.lock().await);
-    for stop in workers.into_values() {
-        let _ = stop.send(true);
+    retain_workers(network, &HashSet::new()).await;
+}
+
+async fn retain_workers(network: &NetworkRuntime, allowed: &HashSet<String>) {
+    let mut workers = network.relay_workers.lock().await;
+    let removed: Vec<_> = workers
+        .keys()
+        .filter(|id| !allowed.contains(*id))
+        .cloned()
+        .collect();
+    for id in removed {
+        if let Some(task) = workers.remove(&id) {
+            task.abort();
+            let _ = task.await;
+        }
     }
-    network.relay_sessions.lock().await.clear();
+    network
+        .relay_sessions
+        .lock()
+        .await
+        .retain(|id, _| allowed.contains(id));
+    let mut last = network.last_session.lock().await;
+    if last.as_ref().is_some_and(|s| !allowed.contains(&s.peer_id)) {
+        *last = None;
+    }
+}
+
+async fn reconcile_relay(
+    network: &Arc<NetworkRuntime>,
+    state: &Mutex<State>,
+    next: State,
+) -> Result<()> {
+    let mut current = state.lock().await;
+    let automatic = matches!(
+        std::env::var("FREEBORN_MESH_TUN_ADDRESS").as_deref(),
+        Ok("auto4" | "auto6")
+    );
+    if automatic && let Some(local) = network.tun_local_address {
+        *network.tun_peer_routes.write().await = auto_routes(local, &next.paired_peers)?;
+    }
+    retain_workers(network, &next.paired_peers).await;
+    start_relay_workers(network, next.paired_peers.clone()).await?;
+    *current = next;
+    Ok(())
 }
 
 struct RelayWorker {
@@ -619,7 +661,6 @@ struct RelayWorker {
     tun: Option<Arc<TunDevice>>,
     tun_local_address: Option<IpAddr>,
     tun_peer_address: Option<IpAddr>,
-    stop: watch::Receiver<bool>,
 }
 
 async fn run_relay_worker(worker: RelayWorker) {
@@ -635,13 +676,9 @@ async fn run_relay_worker(worker: RelayWorker) {
         tun,
         tun_local_address,
         tun_peer_address,
-        mut stop,
     } = worker;
     let slot = relay_slot(local_peer, remote_peer);
     loop {
-        if *stop.borrow() {
-            break;
-        }
         let attempt = async {
             let link = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -677,7 +714,6 @@ async fn run_relay_worker(worker: RelayWorker) {
                     tun_local_address,
                     tun_peer_address,
                 },
-                stop.clone(),
             )
             .await;
             Ok::<(), anyhow::Error>(())
@@ -686,13 +722,7 @@ async fn run_relay_worker(worker: RelayWorker) {
         if let Err(error) = attempt {
             tracing::debug!(error = %error, "relay peer session ended");
         }
-        if *stop.borrow() {
-            break;
-        }
-        tokio::select! {
-            changed = stop.changed() => if changed.is_err() || *stop.borrow() { break; },
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -706,11 +736,7 @@ struct RelaySessionContext {
     tun_peer_address: Option<IpAddr>,
 }
 
-async fn run_relay_session(
-    session: PeerSession,
-    context: RelaySessionContext,
-    mut stop: watch::Receiver<bool>,
-) {
+async fn run_relay_session(session: PeerSession, context: RelaySessionContext) {
     let RelaySessionContext {
         peer_text,
         sessions,
@@ -734,7 +760,8 @@ async fn run_relay_session(
     let session = Arc::new(session);
     let (incoming_sender, mut incoming) = mpsc::channel::<std::result::Result<Vec<u8>, String>>(32);
     let receive_session = Arc::clone(&session);
-    let receiver = tokio::spawn(async move {
+    let mut receiver = tokio::task::JoinSet::new();
+    receiver.spawn(async move {
         loop {
             let result = receive_session
                 .receive_any()
@@ -749,18 +776,11 @@ async fn run_relay_session(
     let (commands, mut command_receiver) = mpsc::channel(8);
     {
         let mut routes = sessions.lock().await;
-        if *stop.borrow() {
-            receiver.abort();
-            return;
-        }
         routes.insert(peer_text.clone(), commands.clone());
     }
     let mut sequence = 0_u64;
     loop {
         tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { break; }
-            }
             command = command_receiver.recv() => match command {
                 Some(SessionCommand::Text { message, response }) => {
                     sequence = sequence.wrapping_add(1);
@@ -801,7 +821,7 @@ async fn run_relay_session(
             }
         }
     }
-    receiver.abort();
+    receiver.shutdown().await;
     remove_session_if_current(&sessions, &peer_text, &commands).await;
 }
 
@@ -943,7 +963,7 @@ fn is_peer_tun_packet(
 async fn run_tun_dispatcher(
     device: Arc<TunDevice>,
     sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
-    routes: Arc<HashMap<String, IpAddr>>,
+    routes: Arc<RwLock<HashMap<String, IpAddr>>>,
     local_address: Option<IpAddr>,
 ) {
     let mut packet = vec![0; 1_400];
@@ -956,6 +976,7 @@ async fn run_tun_dispatcher(
             }
         };
         let packet = packet[..size].to_vec();
+        let routes = routes.read().await;
         let Some(peer_id) = route_for_packet(&packet, &routes) else {
             tracing::debug!(
                 "TUN packet is invalid or has no configured peer route; packet dropped"
@@ -1238,7 +1259,7 @@ async fn load_network_runtime(paired: &HashSet<String>) -> Result<Option<Arc<Net
         last_session: Arc::new(Mutex::new(None)),
         tun,
         tun_local_address,
-        tun_peer_routes: Arc::new(tun_peer_routes),
+        tun_peer_routes: Arc::new(RwLock::new(tun_peer_routes)),
         tun_dispatcher_started: AtomicBool::new(false),
     })))
 }
@@ -1763,6 +1784,12 @@ async fn serve(policy: Option<&Path>, initial: bool) -> Result<()> {
                     Some(file) => policy_changed(file, &*state.lock().await),
                     None => false,
                 };
+                if changed && relay_enabled && loaded_cert == cert_version()
+                    && let (Some(file),Some(runtime))=(policy,&network)
+                    && let Ok(next)=load_policy(file) && next.relay_enabled {
+                    reconcile_relay(runtime,&state,next).await?;
+                    continue;
+                }
                 if changed || (!disabled && loaded_cert != cert_version()) {
                     if let Some(runtime) = &network {
                         if let Some(relay) = &runtime.relay {
