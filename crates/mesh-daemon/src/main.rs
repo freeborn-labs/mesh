@@ -57,6 +57,7 @@ struct SessionStatus {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct SavedState {
     version: u8,
     paired_peers: HashSet<String>,
@@ -1505,7 +1506,26 @@ fn load_state(path: &Path) -> std::io::Result<State> {
                 ));
             }
             secure_file_permissions(&metadata)?;
-            let bytes = fs::read(path)?;
+            let file = File::open(path)?;
+            let opened = file.metadata()?;
+            if !same_file(&metadata, &opened) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "state changed while opening",
+                ));
+            }
+            secure_file_permissions(&opened)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_STATE_BYTES + 1),
+                &mut bytes,
+            )?;
+            if bytes.len() as u64 > MAX_STATE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "oversized state",
+                ));
+            }
             let saved: SavedState = serde_json::from_slice(&bytes).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1884,6 +1904,16 @@ mod tests {
                     .map_or(0, |duration| duration.as_nanos())
             ))
             .join("state.json")
+    }
+
+    #[test]
+    fn reject_ambiguous_policy_fields() {
+        for bytes in [
+            r#"{"version":1,"paired_peers":[],"relay_enabled":true,"relay_enabled":false}"#,
+            r#"{"version":1,"paired_peers":[],"relay_enabled":true,"unsupported":true}"#,
+        ] {
+            assert!(serde_json::from_str::<SavedState>(bytes).is_err());
+        }
     }
 
     #[test]

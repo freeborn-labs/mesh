@@ -9,6 +9,18 @@ from operator_policy import update
 
 
 class PolicyTest(unittest.TestCase):
+    def test_ambiguous_policy_is_never_rewritten(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "policy"
+            peer = bytes(SigningKey.generate().verify_key).hex()
+            for extra in ('"relay_enabled":false', '"unsupported":1'):
+                raw = '{"version":1,"paired_peers":[],"relay_enabled":true,' + extra + '}'
+                path.write_text(raw)
+                path.chmod(0o600)
+                with self.assertRaises(ValueError):
+                    update(path, None, peer)
+                self.assertEqual(path.read_text(), raw)
+
     def test_atomic_replacement_and_revocation(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "policy"

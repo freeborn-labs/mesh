@@ -22,6 +22,13 @@ def private_file(path):
         raise ValueError("expected a private regular file")
 
 
+def unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate policy field")
+    return data
+
+
 def update(path, remove, add):
     parent = path.parent
     if not path.is_absolute() or parent.is_symlink() or parent.stat().st_mode & 0o077:
@@ -32,7 +39,11 @@ def update(path, remove, add):
         private_file(path)
         if path.stat().st_size > 65536:
             raise ValueError("oversized policy")
-        data = json.loads(path.read_bytes())
+        with path.open("rb") as source:
+            payload = source.read(65537)
+        if len(payload) > 65536:
+            raise ValueError("oversized policy")
+        data = json.loads(payload, object_pairs_hook=unique_fields)
         if (set(data) != {"version", "paired_peers", "relay_enabled"}
                 or type(data["version"]) is not int or data["version"] != 1
                 or not isinstance(data["paired_peers"], list)
