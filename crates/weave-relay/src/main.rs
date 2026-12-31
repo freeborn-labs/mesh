@@ -87,18 +87,28 @@ async fn handle_peer(
     }
     let slot = bind.header.routing_id;
     let (peer_id, mut incoming) = hub.register(slot).await?;
-    tokio::time::timeout(std::time::Duration::from_secs(10), hub.wait_for_pair(slot))
-        .await
-        .context("timed out waiting for the paired relay peer")?;
+    // A bound peer must wait for the acknowledgement before sending data.
+    let paired = tokio::select! {
+        _ = link.recv_reliable_frame()=>false,
+        _ = hub.wait_for_pair(slot)=>true,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(9))=>false,
+    };
+    if !paired {
+        hub.unregister(slot, peer_id).await;
+        bail!("relay bind ended before the pair was ready");
+    }
     let acknowledgement = Frame::new(MessageType::RelayBind, slot, 0, Vec::new()).encode()?;
     if let Err(error) = link.send_reliable_frame(&acknowledgement).await {
         hub.unregister(slot, peer_id).await;
         return Err(error.into());
     }
 
+    // Keep partial length-prefixed reads alive across other select branches.
+    let mut stream = link.recv_reliable_frame();
     let result = loop {
         tokio::select! {
-            frame = link.recv_reliable_frame() => {
+            frame = &mut stream => {
+                stream = link.recv_reliable_frame();
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(error) => break Err(error.into()),
@@ -192,23 +202,42 @@ impl RelayHub {
     }
 
     async fn forward(&self, slot: [u8; 8], from: u64, frame: Vec<u8>, reliable: bool) {
-        let slots = self.slots.lock().await;
-        if let Some(peers) = slots.get(&slot) {
-            for (peer_id, sender) in peers {
-                if *peer_id != from {
-                    let _ = sender.try_send((frame.clone(), reliable));
+        let target = {
+            let slots = self.slots.lock().await;
+            let Some(peers) = slots.get(&slot) else {
+                return;
+            };
+            if !peers.iter().any(|(id, _)| *id == from) {
+                return;
+            }
+            peers
+                .iter()
+                .find(|(id, _)| *id != from)
+                .map(|(_, tx)| tx.clone())
+        };
+        if let Some(tx) = target {
+            if reliable {
+                if !matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(5), tx.send((frame, true)))
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    self.unregister(slot, from).await;
                 }
+            } else {
+                let _ = tx.try_send((frame, false));
             }
         }
     }
 
     async fn unregister(&self, slot: [u8; 8], peer_id: u64) {
         let mut slots = self.slots.lock().await;
-        if let Some(peers) = slots.get_mut(&slot) {
-            peers.retain(|(candidate, _)| *candidate != peer_id);
-            if peers.is_empty() {
-                slots.remove(&slot);
-            }
+        // Both ends must repeat Noise authentication before reusing the slot.
+        if slots
+            .get(&slot)
+            .is_some_and(|peers| peers.iter().any(|(id, _)| *id == peer_id))
+        {
+            slots.remove(&slot);
         }
     }
 }
@@ -277,6 +306,32 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn reconnect_isolates_old_slot_and_preserves_stream_order() -> anyhow::Result<()> {
+        let hub = Arc::new(RelayHub::default());
+        let slot = [4; 8];
+        let (old, _) = hub.register(slot).await?;
+        let (_, mut other) = hub.register(slot).await?;
+        hub.unregister(slot, old).await;
+        assert!(other.recv().await.is_none());
+        let (fresh, _rx) = hub.register(slot).await?;
+        let (_, mut rx) = hub.register(slot).await?;
+        hub.unregister(slot, old).await;
+        hub.forward(slot, old, vec![255], true).await;
+        for i in 0..SLOT_QUEUE_DEPTH {
+            hub.forward(slot, fresh, vec![i as u8], true).await;
+        }
+        let sender = tokio::spawn(async move { hub.forward(slot, fresh, vec![99], true).await });
+        tokio::task::yield_now().await;
+        assert!(!sender.is_finished());
+        for i in 0..SLOT_QUEUE_DEPTH {
+            assert_eq!(rx.recv().await, Some((vec![i as u8], true)));
+        }
+        sender.await?;
+        assert_eq!(rx.recv().await, Some((vec![99], true)));
+        Ok(())
+    }
+
     #[test]
     fn public_relay_listeners_are_refused() {
         assert!(!is_private_or_local("8.8.8.8".parse().expect("valid IP")));
@@ -315,6 +370,10 @@ mod tests {
             tokio::spawn(async move {
                 loop {
                     let link = server.accept().await?;
+                    assert_eq!(
+                        link.negotiated_key_exchange_group().await,
+                        Some(rustls::NamedGroup::X25519MLKEM768)
+                    );
                     let hub = Arc::clone(&hub);
                     let token = token.clone();
                     tokio::spawn(async move { handle_peer(link, hub, token).await });
@@ -325,11 +384,30 @@ mod tests {
         };
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certs[0].clone())?;
-        let client = Arc::new(QuicTransport::client(
+        let client = Arc::new(QuicTransport::relay_client(
             "127.0.0.1:0".parse()?,
             roots,
             "localhost",
         )?);
+        let abandoned_client = Arc::clone(&client);
+        let abandoned_token = token.clone();
+        let abandoned = tokio::spawn(async move {
+            abandoned_client
+                .connect_relay(address, [9; 8], abandoned_token.as_deref())
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !hub.slots.lock().await.contains_key(&[9; 8]) {
+                tokio::task::yield_now().await;
+            }
+            abandoned.abort();
+            let _ = abandoned.await;
+            while hub.slots.lock().await.contains_key(&[9; 8]) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("abandoned relay bind did not release its slot")?;
         let first_client = Arc::clone(&client);
         let first_token = token.clone();
         let first_task = tokio::spawn(async move {
@@ -349,6 +427,12 @@ mod tests {
         .await
         .context("second QUIC relay connect timed out")??;
         let first = first_task.await??;
+        for link in [&first, &second] {
+            assert_eq!(
+                link.negotiated_key_exchange_group().await,
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
+        }
         let initiator = Arc::new(Identity::from_seed([41; 32]));
         let responder = Arc::new(Identity::from_seed([42; 32]));
         let responder_expected = initiator.peer_id();

@@ -1,4 +1,217 @@
+mod lan;
+mod messages;
+
 use anyhow::{Context, Result};
+use mesh_ipc::{
+    IPC_PROTOCOL_VERSION, MAX_REQUEST_BYTES, Request, Response, SendPayload, StatusReport,
+    resolve_socket_path,
+};
+
+fn message_store() -> &'static messages::MessageStore {
+    static MESSAGES: std::sync::OnceLock<messages::MessageStore> = std::sync::OnceLock::new();
+    MESSAGES.get_or_init(messages::MessageStore::new_ram_only)
+}
+
+fn lan_discovery() -> &'static lan::LanDiscovery {
+    static LAN: std::sync::OnceLock<lan::LanDiscovery> = std::sync::OnceLock::new();
+    LAN.get_or_init(lan::LanDiscovery::new)
+}
+
+static AUTO_PEER_ID: std::sync::OnceLock<PeerId> = std::sync::OnceLock::new();
+
+fn read_verified_seed(seed_path: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    let metadata = fs::symlink_metadata(seed_path)
+        .with_context(|| format!("failed to inspect identity seed {}", seed_path.display()))?;
+    if !metadata.file_type().is_file() || metadata.len() != 32 {
+        anyhow::bail!(
+            "Mesh identity seed {} must be a regular 32-byte file",
+            seed_path.display()
+        );
+    }
+    secure_file_permissions(&metadata)
+        .with_context(|| format!("insecure permissions on {}", seed_path.display()))?;
+    let bytes = zeroize::Zeroizing::new(
+        fs::read(seed_path)
+            .with_context(|| format!("failed to read identity seed {}", seed_path.display()))?,
+    );
+    let seed: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Mesh identity seed must contain exactly 32 bytes"))?;
+    Ok(zeroize::Zeroizing::new(seed))
+}
+
+fn load_or_create_seed_file(state_dir: &Path) -> Result<(PathBuf, zeroize::Zeroizing<[u8; 32]>)> {
+    if let Some(seed_path) = std::env::var_os("FREEBORN_MESH_IDENTITY_SEED").map(PathBuf::from) {
+        let seed = read_verified_seed(&seed_path)?;
+        return Ok((seed_path, seed));
+    }
+
+    let seed_path = state_dir.join("identity.seed");
+    if fs::symlink_metadata(&seed_path).is_ok() {
+        let seed = read_verified_seed(&seed_path)?;
+        return Ok((seed_path, seed));
+    }
+
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed)
+        .map_err(|err| anyhow::anyhow!("OS CSPRNG failed while generating identity seed: {err}"))?;
+
+    ensure_private_parent(state_dir).with_context(|| {
+        format!(
+            "failed to prepare identity directory {}",
+            state_dir.display()
+        )
+    })?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&seed_path)
+        .with_context(|| format!("failed to create identity seed {}", seed_path.display()))?;
+    file.write_all(&*seed)
+        .with_context(|| format!("failed to write identity seed {}", seed_path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to sync identity seed {}", seed_path.display()))?;
+    Ok((seed_path, seed))
+}
+
+fn load_or_create_auto_peer_id(state_path: &Path) -> Result<PeerId> {
+    let parent = state_path
+        .parent()
+        .context("Mesh state path must have a parent directory for identity.seed")?;
+    let (_, seed) = load_or_create_seed_file(parent)?;
+    Ok(Identity::from_seed(*seed).peer_id())
+}
+
+fn cert_sha256_fingerprint(certs: &[rustls::pki_types::CertificateDer<'_>]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(certs[0].as_ref());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn is_allowed_direct_port(port: u16) -> bool {
+    port == 443 || port >= 1024
+}
+
+fn is_allowed_listen_port(port: u16) -> bool {
+    port == 0 || is_allowed_direct_port(port)
+}
+
+fn ensure_auto_tls_certs(state_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let cert_path = state_dir.join("tls.crt");
+    let key_path = state_dir.join("tls.key");
+    let cert_meta = fs::symlink_metadata(&cert_path);
+    let key_meta = fs::symlink_metadata(&key_path);
+    match (cert_meta, key_meta) {
+        (Ok(cm), Ok(km)) => {
+            if !cm.file_type().is_file() {
+                anyhow::bail!(
+                    "Mesh TLS certificate {} must be a regular file",
+                    cert_path.display()
+                );
+            }
+            if !km.file_type().is_file() {
+                anyhow::bail!("Mesh TLS key {} must be a regular file", key_path.display());
+            }
+            secure_file_permissions(&km)
+                .with_context(|| format!("insecure permissions on {}", key_path.display()))?;
+            return Ok((cert_path, key_path));
+        }
+        (Ok(_), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "Mesh TLS certificate {} exists without matching key {}",
+                cert_path.display(),
+                key_path.display()
+            );
+        }
+        (Err(e), Ok(_)) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "Mesh TLS key {} exists without matching certificate {}",
+                key_path.display(),
+                cert_path.display()
+            );
+        }
+        (Err(e), Err(k))
+            if e.kind() == std::io::ErrorKind::NotFound
+                && k.kind() == std::io::ErrorKind::NotFound => {}
+        (Err(e), _) => {
+            return Err(e).with_context(|| format!("failed to inspect {}", cert_path.display()));
+        }
+        (_, Err(e)) => {
+            return Err(e).with_context(|| format!("failed to inspect {}", key_path.display()));
+        }
+    }
+
+    ensure_private_parent(state_dir)
+        .with_context(|| format!("failed to prepare TLS directory {}", state_dir.display()))?;
+    let sans = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ];
+    let certified = rcgen::generate_simple_self_signed(sans)
+        .map_err(|err| anyhow::anyhow!("failed to generate self-signed TLS certificate: {err}"))?;
+    let key_pem = zeroize::Zeroizing::new(certified.signing_key.serialize_pem());
+    let cert_pem = certified.cert.pem();
+
+    let mut key_opts = OpenOptions::new();
+    key_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        key_opts.mode(0o600);
+    }
+    let mut key_file = key_opts
+        .open(&key_path)
+        .with_context(|| format!("failed to create TLS key {}", key_path.display()))?;
+    key_file
+        .write_all(key_pem.as_bytes())
+        .with_context(|| format!("failed to write TLS key {}", key_path.display()))?;
+    key_file
+        .sync_all()
+        .with_context(|| format!("failed to sync TLS key {}", key_path.display()))?;
+
+    let mut cert_opts = OpenOptions::new();
+    cert_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        cert_opts.mode(0o644);
+    }
+    let cert_result = (|| -> Result<()> {
+        let mut cert_file = cert_opts
+            .open(&cert_path)
+            .with_context(|| format!("failed to create TLS certificate {}", cert_path.display()))?;
+        cert_file
+            .write_all(cert_pem.as_bytes())
+            .with_context(|| format!("failed to write TLS certificate {}", cert_path.display()))?;
+        cert_file
+            .sync_all()
+            .with_context(|| format!("failed to sync TLS certificate {}", cert_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = cert_result {
+        let _ = fs::remove_file(&key_path);
+        return Err(err);
+    }
+    Ok((cert_path, key_path))
+}
+
+fn effective_local_peer_id(network: Option<&NetworkRuntime>) -> Option<PeerId> {
+    network
+        .map(|n| n.identity.peer_id())
+        .or_else(|| AUTO_PEER_ID.get().copied())
+}
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -15,32 +228,21 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UnixListener, UnixStream},
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{Mutex, RwLock, mpsc, oneshot},
 };
 use weave_crypto::Identity;
 use weave_proto::PeerId;
 use weave_transport::{
     PeerSession, QuicTransport, TlsTcpTransport, Transport, TransportKind, happy_eyeballs,
+    pem::{is_private_or_local, load_certificates, load_private_key, trust_anchors},
 };
 use weave_tun::{TunDevice, create_device};
 
-const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_STATE_BYTES: u64 = 64 * 1024;
-
-#[derive(Deserialize)]
-struct Request {
-    command: String,
-    value: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Response {
-    ok: bool,
-    message: String,
-}
 
 #[derive(Clone, Default)]
 struct State {
+    operator_managed: bool,
     paired_peers: HashSet<String>,
     relay_enabled: bool,
     last_session: Option<SessionStatus>,
@@ -55,7 +257,33 @@ struct SessionStatus {
     key_exchange_evidence: String,
 }
 
+fn format_transport_session(
+    active_sessions: usize,
+    last_session: Option<&SessionStatus>,
+) -> String {
+    match (active_sessions, last_session) {
+        (0, Some(session)) => format!(
+            "inactive; last_authenticated_session=authenticated peer={} transport={} route={} kex={} evidence={}",
+            session.peer_id,
+            session.transport,
+            session.route,
+            session.key_exchange,
+            session.key_exchange_evidence
+        ),
+        (_, Some(session)) => format!(
+            "authenticated peer={} transport={} route={} kex={} evidence={}",
+            session.peer_id,
+            session.transport,
+            session.route,
+            session.key_exchange,
+            session.key_exchange_evidence
+        ),
+        (_, None) => "not_started".into(),
+    }
+}
+
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct SavedState {
     version: u8,
     paired_peers: HashSet<String>,
@@ -67,14 +295,17 @@ struct NetworkRuntime {
     listener: Arc<TlsTcpTransport>,
     quic_listener: Option<Arc<QuicTransport>>,
     listen_address: SocketAddr,
+    cert_path: PathBuf,
+    cert_fingerprint: String,
     active_sessions: Arc<AtomicUsize>,
     relay: Option<Arc<RelayRuntime>>,
     relay_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
-    relay_workers: Mutex<HashMap<String, watch::Sender<bool>>>,
+    relay_workers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     last_session: Arc<Mutex<Option<SessionStatus>>>,
     tun: Option<Arc<TunDevice>>,
-    tun_local_address: Option<Ipv4Addr>,
-    tun_peer_routes: Arc<HashMap<String, Ipv4Addr>>,
+    tun_local_address: Option<IpAddr>,
+    tun_mode: Option<String>,
+    tun_peer_routes: Arc<RwLock<HashMap<String, IpAddr>>>,
     tun_dispatcher_started: AtomicBool,
 }
 
@@ -107,15 +338,6 @@ impl Drop for ActiveSession {
     }
 }
 
-#[derive(Deserialize)]
-struct SendRequest {
-    peer_id: String,
-    address: Option<SocketAddr>,
-    server_name: Option<String>,
-    peer_certificate_pem: Option<String>,
-    message: String,
-}
-
 impl From<State> for SavedState {
     fn from(state: State) -> Self {
         Self {
@@ -142,6 +364,7 @@ impl TryFrom<SavedState> for State {
             ));
         }
         Ok(Self {
+            operator_managed: false,
             paired_peers: saved.paired_peers,
             relay_enabled: saved.relay_enabled,
             last_session: None,
@@ -185,60 +408,105 @@ async fn dispatch_with_network(
     path: &Path,
     network: Option<Arc<NetworkRuntime>>,
 ) -> Response {
+    {
+        let current = state.lock().await;
+        if current.operator_managed && current.paired_peers.is_empty() {
+            return error("operator policy invalid; networking suspended");
+        }
+    }
     if request.command == "send" {
         return dispatch_send(request.value.as_deref(), state, network).await;
     }
     let mut state = state.lock().await;
+    if state.operator_managed
+        && matches!(
+            request.command.as_str(),
+            "pair" | "unpair" | "relay" | "discover" | "messages.clear" | "storage.set_mode"
+        )
+    {
+        return error("operator policy controls pairing, relay, discovery, and message storage");
+    }
     match request.command.as_str() {
         "status" if request.value.is_none() => {
             let last_session = match network.as_ref() {
                 Some(network) => network.last_session.lock().await.clone(),
                 None => state.last_session.clone(),
             };
+            let active_sessions = network
+                .as_ref()
+                .map_or(0, |network| network.active_sessions.load(Ordering::Relaxed));
             Response {
                 ok: true,
-                message: format!(
-                    "daemon_ready; local_peer={}; mode={}; relay_preference={}; paired_peers={}; listener={}; sessions_active={}; transport_session={}",
-                    network.as_ref().map_or_else(
-                        || "unconfigured".into(),
-                        |network| peer_id_string(network.identity.peer_id())
-                    ),
-                    if state.relay_enabled {
-                        "relay"
-                    } else {
-                        "direct"
-                    },
-                    if state.relay_enabled { "on" } else { "off" },
-                    state.paired_peers.len(),
-                    network.as_ref().map_or_else(
-                        || "disabled".into(),
-                        |network| {
-                            format!(
-                                "{}:{}",
-                                if network.quic_listener.is_some() {
-                                    "tls-tcp+quic"
-                                } else {
-                                    "tls-tcp"
-                                },
-                                network.listen_address
-                            )
-                        }
-                    ),
-                    network
-                        .as_ref()
-                        .map_or(0, |network| network.active_sessions.load(Ordering::Relaxed)),
-                    last_session.as_ref().map_or_else(
-                        || "not_started".into(),
-                        |session| format!(
-                            "authenticated peer={} transport={} route={} kex={} evidence={}",
-                            session.peer_id,
-                            session.transport,
-                            session.route,
-                            session.key_exchange,
-                            session.key_exchange_evidence
-                        )
-                    )
+                message: format_raw_status(
+                    &state,
+                    network.as_deref(),
+                    active_sessions,
+                    last_session.as_ref(),
                 ),
+            }
+        }
+        "status_json" if request.value.is_none() => {
+            let last_session = match network.as_ref() {
+                Some(network) => network.last_session.lock().await.clone(),
+                None => state.last_session.clone(),
+            };
+            let active_sessions = network
+                .as_ref()
+                .map_or(0, |network| network.active_sessions.load(Ordering::Relaxed));
+            let raw_status = format_raw_status(
+                &state,
+                network.as_deref(),
+                active_sessions,
+                last_session.as_ref(),
+            );
+            let mut paired_peers: Vec<String> = state.paired_peers.iter().cloned().collect();
+            paired_peers.sort();
+            let mut tun_peer_routes = match network.as_ref() {
+                Some(network) => network
+                    .tun_peer_routes
+                    .read()
+                    .await
+                    .iter()
+                    .map(|(peer, ip)| format!("{peer}={ip}"))
+                    .collect::<Vec<_>>(),
+                None => Vec::new(),
+            };
+            tun_peer_routes.sort();
+            let relay_state = if !state.relay_enabled {
+                "disabled"
+            } else if network.as_ref().is_none_or(|n| n.relay.is_none()) {
+                "unconfigured"
+            } else if active_sessions > 0
+                && last_session.as_ref().is_some_and(|s| s.route == "relay")
+            {
+                "connected"
+            } else {
+                "awaiting_session"
+            };
+            let report = StatusReport {
+                state: "ready".into(),
+                protocol_version: IPC_PROTOCOL_VERSION,
+                peer_id: effective_local_peer_id(network.as_deref()).map(peer_id_string),
+                paired_peers,
+                relay_enabled: state.relay_enabled,
+                relay_state: relay_state.into(),
+                policy_managed: state.operator_managed,
+                quic_enabled: network.as_ref().is_some_and(|n| n.quic_listener.is_some()),
+                transport_session: format_transport_session(active_sessions, last_session.as_ref()),
+                last_negotiated_group: last_session.as_ref().map(|s| s.key_exchange.clone()),
+                tun_address: network
+                    .as_ref()
+                    .and_then(|n| n.tun_local_address)
+                    .map(|ip| ip.to_string()),
+                tun_mode: network.as_ref().and_then(|n| n.tun_mode.clone()),
+                tun_peer_routes,
+                listen_addr: network.as_ref().map(|n| n.listen_address.to_string()),
+                cert_fingerprint: network.as_ref().map(|n| n.cert_fingerprint.clone()),
+                raw_status,
+            };
+            match serde_json::to_string(&report) {
+                Ok(message) => Response { ok: true, message },
+                Err(_) => error("could not serialize daemon status"),
             }
         }
         "pair" => {
@@ -246,10 +514,29 @@ async fn dispatch_with_network(
                 Some(peer_id) => {
                     let mut updated = state.clone();
                     updated.paired_peers.insert(peer_id);
+                    let next_auto_routes = if updated.relay_enabled
+                        && let Some(network) = network.as_ref()
+                        && matches!(network.tun_mode.as_deref(), Some("auto4" | "auto6"))
+                        && let Some(local) = network.tun_local_address
+                    {
+                        match auto_routes(local, &updated.paired_peers) {
+                            Ok(routes) => Some(routes),
+                            Err(route_error) => {
+                                return error(&format!(
+                                    "could not compute automatic TUN routes: {route_error}"
+                                ));
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     if persist_state(path, &updated).is_err() {
                         return error("could not safely save Mesh state");
                     }
                     *state = updated;
+                    if let (Some(network), Some(routes)) = (network.as_ref(), next_auto_routes) {
+                        *network.tun_peer_routes.write().await = routes;
+                    }
                     if state.relay_enabled
                         && let Some(network) = network.as_ref()
                         && let Err(start_error) =
@@ -265,6 +552,122 @@ async fn dispatch_with_network(
                 None => error("pair requires a 64-character hexadecimal PeerId"),
             }
         }
+        "discover" => match request.value.as_deref() {
+            Some("on") => {
+                let local_peer = effective_local_peer_id(network.as_deref()).map(peer_id_string);
+                let host = std::env::var("HOSTNAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Mesh Device".to_owned());
+                let listen_addr = network.as_ref().map(|n| n.listen_address.to_string());
+                let cert_fingerprint = network.as_ref().map(|n| n.cert_fingerprint.clone());
+                lan_discovery().set_enabled(true, local_peer, host, listen_addr, cert_fingerprint);
+                Response {
+                    ok: true,
+                    message: "LAN discovery enabled".into(),
+                }
+            }
+            Some("off") => {
+                lan_discovery().set_enabled(false, None, String::new(), None, None);
+                Response {
+                    ok: true,
+                    message: "LAN discovery disabled".into(),
+                }
+            }
+            _ => error("discover requires 'on' or 'off'"),
+        },
+        "nearby" if request.value.is_none() => {
+            let list = lan_discovery().list_nearby();
+            match serde_json::to_string(&list) {
+                Ok(message) => Response { ok: true, message },
+                Err(_) => error("could not serialize nearby peers"),
+            }
+        }
+        "messages.list" => {
+            let peer_filter = request
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let list = message_store().list(peer_filter);
+            match serde_json::to_string(&list) {
+                Ok(message) => Response { ok: true, message },
+                Err(_) => error("could not serialize messages"),
+            }
+        }
+        "messages.clear" => {
+            let peer_filter = request
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cleared = message_store().clear(peer_filter);
+            Response {
+                ok: true,
+                message: format!("cleared {cleared} messages"),
+            }
+        }
+        "storage.get_mode" if request.value.is_none() => {
+            let status = message_store().storage_status();
+            match serde_json::to_string(&status) {
+                Ok(message) => Response { ok: true, message },
+                Err(_) => error("could not serialize storage mode"),
+            }
+        }
+        "storage.set_mode" => {
+            let Some(raw) = request.value.as_deref() else {
+                return error("storage.set_mode requires a JSON payload");
+            };
+            let Ok(req) = serde_json::from_str::<mesh_ipc::StorageSetRequest>(raw) else {
+                return error("invalid storage.set_mode payload");
+            };
+            match message_store().set_mode(req.mode, req.migrate, req.wipe_disk) {
+                Ok(status) => match serde_json::to_string(&status) {
+                    Ok(message) => Response { ok: true, message },
+                    Err(_) => error("could not serialize storage mode"),
+                },
+                Err(err) => error(&format!("could not update storage mode: {err}")),
+            }
+        }
+        "unpair" => match request.value.as_deref().and_then(normalize_peer_id) {
+            Some(peer_id) => {
+                let mut updated = state.clone();
+                if !updated.paired_peers.remove(&peer_id) {
+                    return error("peer is not in the local pairing allowlist");
+                }
+                let next_auto_routes = if updated.relay_enabled
+                    && let Some(network) = network.as_ref()
+                    && matches!(network.tun_mode.as_deref(), Some("auto4" | "auto6"))
+                    && let Some(local) = network.tun_local_address
+                {
+                    match auto_routes(local, &updated.paired_peers) {
+                        Ok(routes) => Some(routes),
+                        Err(route_error) => {
+                            return error(&format!(
+                                "could not compute automatic TUN routes: {route_error}"
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if persist_state(path, &updated).is_err() {
+                    return error("could not safely save Mesh state");
+                }
+                *state = updated;
+                if let (Some(network), Some(routes)) = (network.as_ref(), next_auto_routes) {
+                    *network.tun_peer_routes.write().await = routes;
+                }
+                if let Some(network) = network.as_ref() {
+                    retain_workers(network, &state.paired_peers).await;
+                }
+                Response {
+                    ok: true,
+                    message: "peer removed from the local pairing allowlist".into(),
+                }
+            }
+            None => error("unpair requires a 64-character hexadecimal PeerId"),
+        },
         "relay" => match request.value.as_deref() {
             Some("on") => {
                 let Some(network) = network.as_ref() else {
@@ -318,13 +721,10 @@ async fn dispatch_send(
     state: &Mutex<State>,
     network: Option<Arc<NetworkRuntime>>,
 ) -> Response {
-    let Some(network) = network else {
-        return error("peer transport is not configured");
-    };
     let Some(value) = value else {
         return error("send request is missing its payload");
     };
-    let request: SendRequest = match serde_json::from_str(value) {
+    let request: SendPayload = match serde_json::from_str(value) {
         Ok(request) => request,
         Err(_) => return error("send request is invalid"),
     };
@@ -332,18 +732,34 @@ async fn dispatch_send(
         return error("send requires a valid paired PeerId");
     };
     let (relay_enabled, paired) = {
-        let state = state.lock().await;
+        let current = state.lock().await;
         (
-            state.relay_enabled,
-            state.paired_peers.contains(&peer_id_text),
+            current.relay_enabled,
+            current.paired_peers.contains(&peer_id_text),
         )
     };
     if !paired {
-        return error("peer is not in the local pairing allowlist");
+        return error("peer is not paired");
     }
-    if request.message.is_empty() || request.message.len() > 1_900 {
-        return error("send message is invalid or too large");
+    if request.message.is_empty() || request.message.len() > 1_800 {
+        return error("message must be between 1 and 1800 bytes");
     }
+    let Some(network) = network else {
+        if relay_enabled {
+            return error("relay mode enabled without configured relay; send refused");
+        }
+        message_store().push_with_ttl(
+            &peer_id_text,
+            "out",
+            &request.message,
+            "local",
+            request.ttl_secs,
+        );
+        return Response {
+            ok: true,
+            message: "saved locally in message store (no remote transport configured)".into(),
+        };
+    };
     if relay_enabled {
         if request.address.is_some()
             || request.server_name.is_some()
@@ -361,6 +777,8 @@ async fn dispatch_send(
             return error("authenticated relay session is not ready; direct fallback was refused");
         };
         let (response_sender, response_receiver) = oneshot::channel();
+        let outbound_text = request.message.clone();
+        let outbound_ttl = request.ttl_secs;
         if sender
             .send(SessionCommand::Text {
                 message: request.message,
@@ -372,7 +790,16 @@ async fn dispatch_send(
             return error("authenticated relay session closed; direct fallback was refused");
         }
         return match tokio::time::timeout(Duration::from_secs(12), response_receiver).await {
-            Ok(Ok(Ok(message))) => Response { ok: true, message },
+            Ok(Ok(Ok(message))) => {
+                message_store().push_with_ttl(
+                    &peer_id_text,
+                    "out",
+                    &outbound_text,
+                    "relay",
+                    outbound_ttl,
+                );
+                Response { ok: true, message }
+            }
             Ok(Ok(Err(message))) => error(&message),
             Ok(Err(_)) => error("authenticated relay session closed; direct fallback was refused"),
             Err(_) => error("relay send timed out; direct fallback was refused"),
@@ -390,8 +817,8 @@ async fn dispatch_send(
     if !is_private_or_local(address.ip()) {
         return error("public peer addresses are disabled");
     }
-    if address.port() != 443 {
-        return error("peer transport must use port 443");
+    if !is_allowed_direct_port(address.port()) {
+        return error("peer transport must use port 443 or an unprivileged port (>= 1024)");
     }
     if server_name.is_empty() || server_name.len() > 253 {
         return error("direct peer TLS name is invalid");
@@ -400,19 +827,9 @@ async fn dispatch_send(
         Some(peer_id) => peer_id,
         None => return error("paired PeerId is invalid"),
     };
-    let mut roots = rustls::RootCertStore::empty();
-    let certificates =
-        match rustls_pemfile::certs(&mut BufReader::new(peer_certificate_pem.as_bytes()))
-            .collect::<std::result::Result<Vec<_>, _>>()
-        {
-            Ok(certificates) if !certificates.is_empty() => certificates,
-            _ => return error("peer certificate is invalid"),
-        };
-    for certificate in certificates {
-        if roots.add(certificate).is_err() {
-            return error("peer certificate is invalid");
-        }
-    }
+    let Ok(roots) = trust_anchors(peer_certificate_pem.as_bytes()) else {
+        return error("peer certificate is invalid");
+    };
     let quic = match QuicTransport::client(
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         roots.clone(),
@@ -480,6 +897,13 @@ async fn dispatch_send(
         }
         Err(_) => return error("timed out waiting for encrypted completion"),
     }
+    message_store().push_with_ttl(
+        &peer_id_text,
+        "out",
+        &request.message,
+        "direct",
+        request.ttl_secs,
+    );
     Response {
         ok: true,
         message: format!(
@@ -563,11 +987,14 @@ async fn start_relay_workers(
         let Some(peer_id) = parse_peer_id(&peer_text) else {
             continue;
         };
-        let tun_peer_address = network.tun_peer_routes.get(&peer_text).copied();
-        let (stop_sender, stop_receiver) = watch::channel(false);
-        workers.insert(peer_text.clone(), stop_sender);
-        tokio::spawn(run_relay_worker(RelayWorker {
-            peer_text,
+        let tun_peer_address = network
+            .tun_peer_routes
+            .read()
+            .await
+            .get(&peer_text)
+            .copied();
+        let task = tokio::spawn(run_relay_worker(RelayWorker {
+            peer_text: peer_text.clone(),
             local_peer,
             remote_peer: peer_id,
             identity: Arc::clone(&network.identity),
@@ -578,18 +1005,54 @@ async fn start_relay_workers(
             tun: network.tun.clone(),
             tun_local_address: network.tun_local_address,
             tun_peer_address,
-            stop: stop_receiver,
         }));
+        workers.insert(peer_text, task);
     }
     Ok(())
 }
 
 async fn stop_relay_workers(network: &NetworkRuntime) {
-    let workers = std::mem::take(&mut *network.relay_workers.lock().await);
-    for stop in workers.into_values() {
-        let _ = stop.send(true);
+    retain_workers(network, &HashSet::new()).await;
+}
+
+async fn retain_workers(network: &NetworkRuntime, allowed: &HashSet<String>) {
+    let mut workers = network.relay_workers.lock().await;
+    let removed: Vec<_> = workers
+        .keys()
+        .filter(|id| !allowed.contains(*id))
+        .cloned()
+        .collect();
+    for id in removed {
+        if let Some(task) = workers.remove(&id) {
+            task.abort();
+            let _ = task.await;
+        }
     }
-    network.relay_sessions.lock().await.clear();
+    network
+        .relay_sessions
+        .lock()
+        .await
+        .retain(|id, _| allowed.contains(id));
+    let mut last = network.last_session.lock().await;
+    if last.as_ref().is_some_and(|s| !allowed.contains(&s.peer_id)) {
+        *last = None;
+    }
+}
+
+async fn reconcile_relay(
+    network: &Arc<NetworkRuntime>,
+    state: &Mutex<State>,
+    next: State,
+) -> Result<()> {
+    let mut current = state.lock().await;
+    let automatic = matches!(network.tun_mode.as_deref(), Some("auto4" | "auto6"));
+    if automatic && let Some(local) = network.tun_local_address {
+        *network.tun_peer_routes.write().await = auto_routes(local, &next.paired_peers)?;
+    }
+    retain_workers(network, &next.paired_peers).await;
+    start_relay_workers(network, next.paired_peers.clone()).await?;
+    *current = next;
+    Ok(())
 }
 
 struct RelayWorker {
@@ -602,9 +1065,8 @@ struct RelayWorker {
     active_sessions: Arc<AtomicUsize>,
     last_session: Arc<Mutex<Option<SessionStatus>>>,
     tun: Option<Arc<TunDevice>>,
-    tun_local_address: Option<Ipv4Addr>,
-    tun_peer_address: Option<Ipv4Addr>,
-    stop: watch::Receiver<bool>,
+    tun_local_address: Option<IpAddr>,
+    tun_peer_address: Option<IpAddr>,
 }
 
 async fn run_relay_worker(worker: RelayWorker) {
@@ -620,13 +1082,9 @@ async fn run_relay_worker(worker: RelayWorker) {
         tun,
         tun_local_address,
         tun_peer_address,
-        mut stop,
     } = worker;
     let slot = relay_slot(local_peer, remote_peer);
     loop {
-        if *stop.borrow() {
-            break;
-        }
         let attempt = async {
             let link = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -662,7 +1120,6 @@ async fn run_relay_worker(worker: RelayWorker) {
                     tun_local_address,
                     tun_peer_address,
                 },
-                stop.clone(),
             )
             .await;
             Ok::<(), anyhow::Error>(())
@@ -671,13 +1128,7 @@ async fn run_relay_worker(worker: RelayWorker) {
         if let Err(error) = attempt {
             tracing::debug!(error = %error, "relay peer session ended");
         }
-        if *stop.borrow() {
-            break;
-        }
-        tokio::select! {
-            changed = stop.changed() => if changed.is_err() || *stop.borrow() { break; },
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -687,15 +1138,11 @@ struct RelaySessionContext {
     active_sessions: Arc<AtomicUsize>,
     last_session: Arc<Mutex<Option<SessionStatus>>>,
     tun: Option<Arc<TunDevice>>,
-    tun_local_address: Option<Ipv4Addr>,
-    tun_peer_address: Option<Ipv4Addr>,
+    tun_local_address: Option<IpAddr>,
+    tun_peer_address: Option<IpAddr>,
 }
 
-async fn run_relay_session(
-    session: PeerSession,
-    context: RelaySessionContext,
-    mut stop: watch::Receiver<bool>,
-) {
+async fn run_relay_session(session: PeerSession, context: RelaySessionContext) {
     let RelaySessionContext {
         peer_text,
         sessions,
@@ -706,6 +1153,10 @@ async fn run_relay_session(
         tun_peer_address,
     } = context;
     let Some((key_exchange, evidence)) = session_key_exchange(&session) else {
+        tracing::warn!(
+            peer = %peer_text,
+            "relay session did not establish the required hybrid group"
+        );
         return;
     };
     *last_session.lock().await = Some(SessionStatus {
@@ -719,7 +1170,8 @@ async fn run_relay_session(
     let session = Arc::new(session);
     let (incoming_sender, mut incoming) = mpsc::channel::<std::result::Result<Vec<u8>, String>>(32);
     let receive_session = Arc::clone(&session);
-    let receiver = tokio::spawn(async move {
+    let mut receiver = tokio::task::JoinSet::new();
+    receiver.spawn(async move {
         loop {
             let result = receive_session
                 .receive_any()
@@ -732,21 +1184,38 @@ async fn run_relay_session(
         }
     });
     let (commands, mut command_receiver) = mpsc::channel(8);
-    sessions
-        .lock()
-        .await
-        .insert(peer_text.clone(), commands.clone());
+    {
+        let mut routes = sessions.lock().await;
+        routes.insert(peer_text.clone(), commands.clone());
+    }
     let mut sequence = 0_u64;
     loop {
         tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { break; }
-            }
             command = command_receiver.recv() => match command {
                 Some(SessionCommand::Text { message, response }) => {
                     sequence = sequence.wrapping_add(1);
-                    let result = run_relay_text_send(&session, &mut incoming, tun.as_ref(), sequence, &message).await;
-                    let _ = response.send(result);
+                    match run_relay_text_send(
+                        &session,
+                        &mut incoming,
+                        tun.as_ref(),
+                        (tun_peer_address, tun_local_address),
+                        sequence,
+                        &message,
+                    )
+                    .await
+                    {
+                        Ok(result) => {
+                            let _ = response.send(Ok(result));
+                        }
+                        Err(RelayTextError::InvalidTunPacket) => {
+                            let _ = response.send(Err("invalid peer TUN route".into()));
+                            tracing::warn!(peer = %peer_text, "peer TUN packet addresses do not match its configured route");
+                            break;
+                        }
+                        Err(RelayTextError::Message(err)) => {
+                            let _ = response.send(Err(err));
+                        }
+                    }
                 }
                 Some(SessionCommand::Packet(packet)) => {
                     if let Err(error) = session.send_packet(&packet).await {
@@ -769,7 +1238,9 @@ async fn run_relay_session(
                             tracing::debug!(error = %error, "could not inject peer TUN packet");
                             break;
                         }
-                    } else if let Err(error) = handle_relay_message(&session, &message).await {
+                    } else if let Err(error) =
+                        handle_relay_message(&session, &peer_text, &message).await
+                    {
                         tracing::debug!(error = %error, "invalid relay peer message");
                         break;
                     }
@@ -782,7 +1253,7 @@ async fn run_relay_session(
             }
         }
     }
-    receiver.abort();
+    receiver.shutdown().await;
     remove_session_if_current(&sessions, &peer_text, &commands).await;
 }
 
@@ -800,13 +1271,14 @@ async fn remove_session_if_current(
     }
 }
 
-async fn handle_relay_message(session: &PeerSession, payload: &[u8]) -> Result<()> {
+async fn handle_relay_message(session: &PeerSession, peer_id: &str, payload: &[u8]) -> Result<()> {
     match decode_relay_text(payload) {
         Some(RelayTextPacket::Request { id, message }) if !message.is_empty() => {
             tracing::info!(
                 text_bytes = message.len(),
                 "authenticated relay text received"
             );
+            message_store().push(peer_id, "in", &message, "relay");
             session.send(&encode_relay_ack(id)).await?;
             Ok(())
         }
@@ -815,48 +1287,71 @@ async fn handle_relay_message(session: &PeerSession, payload: &[u8]) -> Result<(
     }
 }
 
+enum RelayTextError {
+    Message(String),
+    InvalidTunPacket,
+}
+
 async fn run_relay_text_send(
     session: &PeerSession,
     incoming: &mut mpsc::Receiver<std::result::Result<Vec<u8>, String>>,
     tun: Option<&Arc<TunDevice>>,
+    route: (Option<IpAddr>, Option<IpAddr>),
     id: u64,
     message: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, RelayTextError> {
     session
         .send(&encode_relay_request(id, message))
         .await
-        .map_err(|error| format!("encrypted relay send failed: {error}"))?;
+        .map_err(|error| {
+            RelayTextError::Message(format!("encrypted relay send failed: {error}"))
+        })?;
     loop {
         let payload = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
             .await
-            .map_err(|_| "relay acknowledgement timed out; no direct fallback occurred".to_owned())?
-            .ok_or_else(|| "relay session closed; no direct fallback occurred".to_owned())?
+            .map_err(|_| {
+                RelayTextError::Message(
+                    "relay acknowledgement timed out; no direct fallback occurred".to_owned(),
+                )
+            })?
+            .ok_or_else(|| {
+                RelayTextError::Message(
+                    "relay session closed; no direct fallback occurred".to_owned(),
+                )
+            })?
             .map_err(|error| {
-                format!("relay session failed: {error}; no direct fallback occurred")
+                RelayTextError::Message(format!(
+                    "relay session failed: {error}; no direct fallback occurred"
+                ))
             })?;
         if tun.is_some() && looks_like_ip_packet(&payload) {
+            if !is_peer_tun_packet(&payload, route.0, route.1) {
+                return Err(RelayTextError::InvalidTunPacket);
+            }
             if let Some(device) = tun {
-                device
-                    .send(&payload)
-                    .await
-                    .map_err(|error| format!("could not inject peer TUN packet: {error}"))?;
+                device.send(&payload).await.map_err(|error| {
+                    RelayTextError::Message(format!("could not inject peer TUN packet: {error}"))
+                })?;
             }
             continue;
         }
         match decode_relay_text(&payload) {
             Some(RelayTextPacket::Ack { id: acknowledged }) if acknowledged == id => {
                 return Ok(
-                    "authenticated peer session route=relay transport=quic kex=X25519MLKEM768 ack=received"
+                    "authenticated peer session route=relay transport=quic kex=X25519MLKEM768 evidence=observed ack=received"
                         .to_owned(),
                 );
             }
             Some(RelayTextPacket::Request { id, message }) if !message.is_empty() => {
-                session
-                    .send(&encode_relay_ack(id))
-                    .await
-                    .map_err(|error| format!("could not answer relay peer request: {error}"))?;
+                session.send(&encode_relay_ack(id)).await.map_err(|error| {
+                    RelayTextError::Message(format!("could not answer relay peer request: {error}"))
+                })?;
             }
-            _ => return Err("relay peer returned an invalid application message".into()),
+            _ => {
+                return Err(RelayTextError::Message(
+                    "relay peer returned an invalid application message".into(),
+                ));
+            }
         }
     }
 }
@@ -876,48 +1371,52 @@ fn looks_like_ip_packet(packet: &[u8]) -> bool {
     }
 }
 
-fn packet_ipv4_source(packet: &[u8]) -> Option<Ipv4Addr> {
-    looks_like_ipv4_packet(packet)
-        .then(|| Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]))
+fn packet_source(packet: &[u8]) -> Option<IpAddr> {
+    packet_endpoints(packet).map(|pair| pair.0)
 }
 
-fn packet_ipv4_destination(packet: &[u8]) -> Option<Ipv4Addr> {
-    looks_like_ipv4_packet(packet)
-        .then(|| Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]))
+fn packet_destination(packet: &[u8]) -> Option<IpAddr> {
+    packet_endpoints(packet).map(|pair| pair.1)
 }
 
-fn looks_like_ipv4_packet(packet: &[u8]) -> bool {
-    if packet.len() < 20 || packet[0] >> 4 != 4 {
-        return false;
+fn packet_endpoints(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    if !looks_like_ip_packet(packet) {
+        return None;
     }
-    let header_len = usize::from(packet[0] & 0x0f) * 4;
-    let packet_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-    (20..=packet.len()).contains(&header_len) && packet_len == packet.len()
+    if packet[0] >> 4 == 4 {
+        let src: [u8; 4] = packet[12..16].try_into().ok()?;
+        let dst: [u8; 4] = packet[16..20].try_into().ok()?;
+        Some((src.into(), dst.into()))
+    } else {
+        let src: [u8; 16] = packet[8..24].try_into().ok()?;
+        let dst: [u8; 16] = packet[24..40].try_into().ok()?;
+        Some((src.into(), dst.into()))
+    }
 }
 
 fn is_local_tun_packet(
     packet: &[u8],
-    local_address: Option<Ipv4Addr>,
-    routes: &HashMap<String, Ipv4Addr>,
+    local_address: Option<IpAddr>,
+    routes: &HashMap<String, IpAddr>,
 ) -> bool {
-    local_address.is_some_and(|address| packet_ipv4_source(packet) == Some(address))
+    local_address.is_some_and(|address| packet_source(packet) == Some(address))
         && route_for_packet(packet, routes).is_some()
 }
 
 fn is_peer_tun_packet(
     packet: &[u8],
-    peer_address: Option<Ipv4Addr>,
-    local_address: Option<Ipv4Addr>,
+    peer_address: Option<IpAddr>,
+    local_address: Option<IpAddr>,
 ) -> bool {
-    peer_address.is_some_and(|address| packet_ipv4_source(packet) == Some(address))
-        && local_address.is_some_and(|address| packet_ipv4_destination(packet) == Some(address))
+    peer_address.is_some_and(|address| packet_source(packet) == Some(address))
+        && local_address.is_some_and(|address| packet_destination(packet) == Some(address))
 }
 
 async fn run_tun_dispatcher(
     device: Arc<TunDevice>,
     sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>,
-    routes: Arc<HashMap<String, Ipv4Addr>>,
-    local_address: Option<Ipv4Addr>,
+    routes: Arc<RwLock<HashMap<String, IpAddr>>>,
+    local_address: Option<IpAddr>,
 ) {
     let mut packet = vec![0; 1_400];
     loop {
@@ -929,6 +1428,7 @@ async fn run_tun_dispatcher(
             }
         };
         let packet = packet[..size].to_vec();
+        let routes = routes.read().await;
         let Some(peer_id) = route_for_packet(&packet, &routes) else {
             tracing::debug!(
                 "TUN packet is invalid or has no configured peer route; packet dropped"
@@ -993,11 +1493,19 @@ async fn handle_incoming_link(
         }
     };
     let peer_id_text = peer_id_string(session.peer_id());
-    if !state.lock().await.paired_peers.contains(&peer_id_text) {
+    let allowed = {
+        let state = state.lock().await;
+        !state.relay_enabled && state.paired_peers.contains(&peer_id_text)
+    };
+    if !allowed {
         tracing::debug!(peer = %peer_id_text, "unpaired peer rejected");
         return;
     }
     let Some((key_exchange, evidence)) = session_key_exchange(&session) else {
+        tracing::warn!(
+            peer = %peer_id_text,
+            "direct peer session did not establish the required hybrid group"
+        );
         return;
     };
     let _active_session = ActiveSession::begin(&network.active_sessions);
@@ -1010,7 +1518,13 @@ async fn handle_incoming_link(
     });
     match tokio::time::timeout(Duration::from_secs(10), session.receive()).await {
         Ok(Ok(payload)) if payload.starts_with(b"weave-text-v1\0") => {
-            let text_bytes = payload.len() - b"weave-text-v1\0".len();
+            let body = &payload[b"weave-text-v1\0".len()..];
+            let text_bytes = body.len();
+            if let Ok(text) = std::str::from_utf8(body)
+                && !text.is_empty()
+            {
+                message_store().push(&peer_id_text, "in", text, "direct");
+            }
             tracing::info!(peer = %peer_id_text, text_bytes, "authenticated peer text received");
             if let Err(error) = session.send(b"weave-text-ack-v1").await {
                 tracing::debug!(error = %error, "could not acknowledge peer text");
@@ -1063,7 +1577,6 @@ fn session_key_exchange(session: &PeerSession) -> Option<(&'static str, &'static
         (TransportKind::TlsTcp, Some(rustls::NamedGroup::X25519MLKEM768)) => {
             Some(("X25519MLKEM768", "observed"))
         }
-        (TransportKind::Quic, None) => Some(("X25519MLKEM768", "provider-restricted")),
         (TransportKind::Quic, Some(rustls::NamedGroup::X25519MLKEM768)) => {
             Some(("X25519MLKEM768", "observed"))
         }
@@ -1121,40 +1634,49 @@ fn state_path() -> PathBuf {
         .join(".local/state/freeborn-mesh/state.json")
 }
 
-async fn load_network_runtime() -> Result<Option<Arc<NetworkRuntime>>> {
-    let Ok(listen) = std::env::var("FREEBORN_MESH_LISTEN") else {
-        return Ok(None);
+async fn load_network_runtime(
+    paired: &HashSet<String>,
+    state_path: &Path,
+) -> Result<Option<Arc<NetworkRuntime>>> {
+    let state_dir = state_path
+        .parent()
+        .context("Mesh state path must have a parent directory")?;
+    let listen_address: SocketAddr = match std::env::var("FREEBORN_MESH_LISTEN") {
+        Ok(listen) => listen.parse().context("invalid FREEBORN_MESH_LISTEN")?,
+        Err(std::env::VarError::NotPresent) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Err(err) => return Err(err).context("invalid FREEBORN_MESH_LISTEN"),
     };
-    let listen_address: SocketAddr = listen.parse().context("invalid FREEBORN_MESH_LISTEN")?;
     if !is_private_or_local(listen_address.ip()) {
         anyhow::bail!("Mesh listener must bind to a local or private address");
     }
-    let seed_path = required_path("FREEBORN_MESH_IDENTITY_SEED")?;
-    let certificate_path = required_path("FREEBORN_MESH_TLS_CERT")?;
-    let key_path = required_path("FREEBORN_MESH_TLS_KEY")?;
-    let metadata = fs::symlink_metadata(&seed_path)?;
-    if !metadata.file_type().is_file() || metadata.len() != 32 {
-        anyhow::bail!("Mesh identity seed must be a regular 32-byte file");
+    if !is_allowed_listen_port(listen_address.port()) {
+        anyhow::bail!("Mesh listener must use port 0, 443, or an unprivileged port (>= 1024)");
     }
-    secure_file_permissions(&metadata)?;
-    let seed: [u8; 32] = fs::read(&seed_path)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Mesh identity seed must contain 32 bytes"))?;
-    let identity = Arc::new(Identity::from_seed(seed));
+    let (_, seed) = load_or_create_seed_file(state_dir)?;
+    let identity = Arc::new(Identity::from_seed(*seed));
 
-    let certificate_file = fs::File::open(certificate_path)?;
-    let certificates = rustls_pemfile::certs(&mut BufReader::new(certificate_file))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if certificates.is_empty() {
-        anyhow::bail!("Mesh TLS certificate file is empty");
+    let env_cert = std::env::var_os("FREEBORN_MESH_TLS_CERT").map(PathBuf::from);
+    let env_key = std::env::var_os("FREEBORN_MESH_TLS_KEY").map(PathBuf::from);
+    let (certificate_path, key_path) = match (env_cert, env_key) {
+        (Some(c), Some(k)) => (c, k),
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("FREEBORN_MESH_TLS_CERT and FREEBORN_MESH_TLS_KEY must both be set")
+        }
+        (None, None) => ensure_auto_tls_certs(state_dir)?,
+    };
+
+    let cert_metadata = fs::symlink_metadata(&certificate_path)?;
+    if !cert_metadata.file_type().is_file() {
+        anyhow::bail!("Mesh TLS certificate must be a regular file");
     }
+    let certificates = load_certificates(&certificate_path)?;
+    let cert_fingerprint = cert_sha256_fingerprint(&certificates);
     let key_metadata = fs::symlink_metadata(&key_path)?;
     if !key_metadata.file_type().is_file() {
         anyhow::bail!("Mesh TLS key must be a regular file");
     }
     secure_file_permissions(&key_metadata)?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(key_path)?))?
-        .context("Mesh TLS key file is empty")?;
+    let key = load_private_key(&key_path)?;
     let quic_enabled = match std::env::var("FREEBORN_MESH_QUIC").as_deref() {
         Ok("off") => false,
         Ok("on") | Err(std::env::VarError::NotPresent) => true,
@@ -1173,24 +1695,48 @@ async fn load_network_runtime() -> Result<Option<Arc<NetworkRuntime>>> {
     };
     let listener = TlsTcpTransport::server(tcp_listener, certificates, key)?;
     let relay = load_relay_runtime()?;
-    let tun_config = load_tun_device()?;
-    let tun_peer_routes = load_tun_peer_routes(
-        tun_config
-            .as_ref()
-            .map(|(_, address, prefix)| (*address, *prefix)),
-    )?;
-    if tun_config.is_some() && tun_peer_routes.is_empty() {
-        anyhow::bail!(
-            "FREEBORN_MESH_TUN_ADDRESS requires at least one FREEBORN_MESH_TUN_PEER_ROUTES entry"
-        );
-    }
-    let tun_local_address = tun_config.as_ref().map(|(_, address, _)| *address);
-    let tun = tun_config.map(|(device, _, _)| Arc::new(device));
+    let (tun, tun_local_address, tun_mode, tun_peer_routes) =
+        if let Ok(mode @ ("auto4" | "auto6")) =
+            std::env::var("FREEBORN_MESH_TUN_ADDRESS").as_deref()
+        {
+            if std::env::var_os("FREEBORN_MESH_TUN_PEER_ROUTES").is_some() {
+                anyhow::bail!("automatic addressing cannot use manual routes");
+            }
+            let (local, prefix) = if mode == "auto4" {
+                (auto_ipv4(identity.peer_id()), 16)
+            } else {
+                (auto_address(identity.peer_id()), 64)
+            };
+            let routes = auto_routes(local, paired)?;
+            let device = create_device("wvtun0", &local.to_string(), prefix, TransportKind::Quic)?;
+            (
+                Some(Arc::new(device)),
+                Some(local),
+                Some(mode.to_owned()),
+                routes,
+            )
+        } else {
+            let config = load_tun_device()?;
+            let routes = load_tun_peer_routes(config.as_ref().map(|(_, a, p)| (*a, *p)))?;
+            if config.is_some() && routes.is_empty() {
+                anyhow::bail!("manual TUN requires peer routes");
+            }
+            let local = config.as_ref().map(|(_, a, _)| IpAddr::V4(*a));
+            let mode = config.as_ref().map(|_| "manual".to_owned());
+            (
+                config.map(|(device, _, _)| Arc::new(device)),
+                local,
+                mode,
+                routes,
+            )
+        };
     Ok(Some(Arc::new(NetworkRuntime {
         identity,
         listener: Arc::new(listener),
         quic_listener,
         listen_address,
+        cert_path: certificate_path,
+        cert_fingerprint,
         active_sessions: Arc::new(AtomicUsize::new(0)),
         relay,
         relay_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1198,9 +1744,44 @@ async fn load_network_runtime() -> Result<Option<Arc<NetworkRuntime>>> {
         last_session: Arc::new(Mutex::new(None)),
         tun,
         tun_local_address,
-        tun_peer_routes: Arc::new(tun_peer_routes),
+        tun_mode,
+        tun_peer_routes: Arc::new(RwLock::new(tun_peer_routes)),
         tun_dispatcher_started: AtomicBool::new(false),
     })))
+}
+
+fn auto_ipv4(peer: PeerId) -> IpAddr {
+    let digest = blake3::hash(&peer.0);
+    let host = u16::from_be_bytes([digest.as_bytes()[0], digest.as_bytes()[1]]) % 65534 + 1;
+    let [hi, lo] = host.to_be_bytes();
+    [10, 240, hi, lo].into()
+}
+
+fn auto_address(peer: PeerId) -> IpAddr {
+    let mut bytes = [
+        0xfd, 0x46, 0x72, 0x65, 0x65, 0x62, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    bytes[8..].copy_from_slice(&blake3::hash(&peer.0).as_bytes()[..8]);
+    bytes.into()
+}
+
+fn auto_routes(local: IpAddr, paired: &HashSet<String>) -> Result<HashMap<String, IpAddr>> {
+    let mut seen = HashSet::from([local]);
+    paired
+        .iter()
+        .map(|peer| {
+            let id = parse_peer_id(peer).context("invalid paired peer")?;
+            let address = if local.is_ipv4() {
+                auto_ipv4(id)
+            } else {
+                auto_address(id)
+            };
+            if !seen.insert(address) {
+                anyhow::bail!("duplicate automatic TUN address");
+            }
+            Ok((peer.clone(), address))
+        })
+        .collect()
 }
 
 fn load_tun_device() -> Result<Option<(TunDevice, Ipv4Addr, u8)>> {
@@ -1231,7 +1812,7 @@ fn load_tun_device() -> Result<Option<(TunDevice, Ipv4Addr, u8)>> {
     )))
 }
 
-fn load_tun_peer_routes(tun: Option<(Ipv4Addr, u8)>) -> Result<HashMap<String, Ipv4Addr>> {
+fn load_tun_peer_routes(tun: Option<(Ipv4Addr, u8)>) -> Result<HashMap<String, IpAddr>> {
     let Ok(value) = std::env::var("FREEBORN_MESH_TUN_PEER_ROUTES") else {
         return Ok(HashMap::new());
     };
@@ -1245,7 +1826,7 @@ fn parse_tun_peer_routes(
     value: &str,
     local_address: Ipv4Addr,
     prefix: u8,
-) -> Result<HashMap<String, Ipv4Addr>> {
+) -> Result<HashMap<String, IpAddr>> {
     let mut routes = HashMap::new();
     let mut addresses = HashSet::new();
     for entry in value.split(',') {
@@ -1262,7 +1843,7 @@ fn parse_tun_peer_routes(
             || address.is_multicast()
             || !ipv4_in_prefix(address, local_address, prefix)
             || !addresses.insert(address)
-            || routes.insert(peer, address).is_some()
+            || routes.insert(peer, address.into()).is_some()
         {
             anyhow::bail!(
                 "TUN peer routes must use unique private addresses inside the TUN subnet"
@@ -1282,8 +1863,8 @@ fn ipv4_in_prefix(address: Ipv4Addr, network_address: Ipv4Addr, prefix: u8) -> b
     address & mask == network && address != network && address != (network | !mask)
 }
 
-fn route_for_packet<'a>(packet: &[u8], routes: &'a HashMap<String, Ipv4Addr>) -> Option<&'a str> {
-    let destination = packet_ipv4_destination(packet)?;
+fn route_for_packet<'a>(packet: &[u8], routes: &'a HashMap<String, IpAddr>) -> Option<&'a str> {
+    let destination = packet_destination(packet)?;
     routes
         .iter()
         .find_map(|(peer, address)| (*address == destination).then_some(peer.as_str()))
@@ -1308,6 +1889,10 @@ fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
         .context("FREEBORN_MESH_RELAY_ADDRESS is required")?
         .parse()
         .context("invalid FREEBORN_MESH_RELAY_ADDRESS")?;
+    anyhow::ensure!(
+        is_private_or_local(address.ip()) && address.port() != 0,
+        "relay must use a local or private endpoint"
+    );
     let name = name.context("FREEBORN_MESH_RELAY_SERVER_NAME is required")?;
     let certificate = certificate.context("FREEBORN_MESH_RELAY_CERT is required")?;
     if name.is_empty() || name.len() > 253 {
@@ -1316,19 +1901,13 @@ fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
     if token.as_ref().is_some_and(|token| token.len() < 32) {
         anyhow::bail!("FREEBORN_MESH_RELAY_TOKEN must contain at least 32 bytes when set");
     }
-    let certificate_file = File::open(certificate)?;
-    let certificates = rustls_pemfile::certs(&mut BufReader::new(certificate_file))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if certificates.is_empty() {
-        anyhow::bail!("relay certificate file is empty");
+    let relay_cert_metadata = fs::symlink_metadata(&certificate)?;
+    if !relay_cert_metadata.file_type().is_file() {
+        anyhow::bail!("Mesh relay certificate must be a regular file");
     }
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in certificates {
-        roots
-            .add(certificate)
-            .context("invalid relay certificate")?;
-    }
-    let client = QuicTransport::client(
+    let roots = trust_anchors(BufReader::new(File::open(certificate)?))
+        .context("invalid relay trust file")?;
+    let client = QuicTransport::relay_client(
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         roots,
         name,
@@ -1340,37 +1919,64 @@ fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
     })))
 }
 
-fn required_path(name: &str) -> Result<PathBuf> {
-    std::env::var_os(name)
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("{name} is required when FREEBORN_MESH_LISTEN is set"))
-}
-
-fn is_private_or_local(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => {
-            address.is_private() || address.is_loopback() || address.is_link_local()
-        }
-        IpAddr::V6(address) => {
-            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
-        }
-    }
+fn format_raw_status(
+    state: &State,
+    network: Option<&NetworkRuntime>,
+    active_sessions: usize,
+    last_session: Option<&SessionStatus>,
+) -> String {
+    format!(
+        "daemon_ready; tun_address={}; local_peer={}; mode={}; relay_preference={}; paired_peers={}; listener={}; sessions_active={}; transport_session={}",
+        network
+            .and_then(|n| n.tun_local_address)
+            .map_or_else(|| "disabled".into(), |ip| ip.to_string()),
+        effective_local_peer_id(network).map_or_else(|| "unconfigured".into(), peer_id_string),
+        if state.relay_enabled {
+            "relay"
+        } else {
+            "direct"
+        },
+        if state.relay_enabled { "on" } else { "off" },
+        state.paired_peers.len(),
+        network.map_or_else(
+            || "disabled".into(),
+            |network| {
+                format!(
+                    "{}:{}",
+                    if network.quic_listener.is_some() {
+                        "tls-tcp+quic"
+                    } else {
+                        "tls-tcp"
+                    },
+                    network.listen_address
+                )
+            }
+        ),
+        active_sessions,
+        format_transport_session(active_sessions, last_session)
+    )
 }
 
 fn parse_peer_id(value: &str) -> Option<PeerId> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let mut peer_id = [0; 32];
-    for (index, offset) in (0..bytes.len()).step_by(2).enumerate() {
-        peer_id[index] = (hex_value(bytes[offset])? << 4) | hex_value(bytes[offset + 1])?;
-    }
-    Some(PeerId(peer_id))
+    value.parse::<PeerId>().ok()
 }
 
 fn peer_id_string(peer_id: PeerId) -> String {
-    peer_id.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    peer_id.to_string()
+}
+
+fn load_policy(path: &Path) -> Result<State> {
+    anyhow::ensure!(
+        path.is_absolute(),
+        "operator policy requires an absolute path"
+    );
+    let mut state = load_state(path)?;
+    anyhow::ensure!(
+        !state.paired_peers.is_empty(),
+        "missing or empty operator policy"
+    );
+    state.operator_managed = true;
+    Ok(state)
 }
 
 fn load_state(path: &Path) -> std::io::Result<State> {
@@ -1392,7 +1998,26 @@ fn load_state(path: &Path) -> std::io::Result<State> {
                 ));
             }
             secure_file_permissions(&metadata)?;
-            let bytes = fs::read(path)?;
+            let file = File::open(path)?;
+            let opened = file.metadata()?;
+            if !same_file(&metadata, &opened) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "state changed while opening",
+                ));
+            }
+            secure_file_permissions(&opened)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_STATE_BYTES + 1),
+                &mut bytes,
+            )?;
+            if bytes.len() as u64 > MAX_STATE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "oversized state",
+                ));
+            }
             let saved: SavedState = serde_json::from_slice(&bytes).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1533,25 +2158,10 @@ fn secure_file_permissions(_metadata: &fs::Metadata) -> std::io::Result<()> {
 }
 
 fn normalize_peer_id(value: &str) -> Option<String> {
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    let mut peer_id = [0; 32];
-    for (index, offset) in (0..bytes.len()).step_by(2).enumerate() {
-        peer_id[index] = (hex_value(bytes[offset])? << 4) | hex_value(bytes[offset + 1])?;
-    }
-    Identity::verify_peer_id(PeerId(peer_id)).ok()?;
-    Some(value.to_ascii_lowercase())
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    let lower = value.to_ascii_lowercase();
+    let peer_id: PeerId = lower.parse().ok()?;
+    Identity::verify_peer_id(peer_id).ok()?;
+    Some(lower)
 }
 
 fn error(message: &str) -> Response {
@@ -1584,11 +2194,30 @@ impl<R: AsyncReadExt + Unpin> ReadUntilNewline for R {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let socket = std::env::var_os("FREEBORN_MESH_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/freeborn-meshd.sock"));
+fn main() -> Result<()> {
+    let policy = std::env::var_os("FREEBORN_MESH_POLICY").map(PathBuf::from);
+    let mut initial = true;
+    loop {
+        // Dropping the runtime joins all tasks, including detached session readers,
+        // before any replacement listener or route becomes available.
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(serve(policy.as_deref(), initial))?;
+        drop(runtime);
+        initial = false;
+    }
+}
+
+fn policy_changed(path: &Path, current: &State) -> bool {
+    match load_policy(path) {
+        Ok(next) => {
+            next.paired_peers != current.paired_peers || next.relay_enabled != current.relay_enabled
+        }
+        Err(_) => !current.paired_peers.is_empty(),
+    }
+}
+
+async fn serve(policy: Option<&Path>, initial: bool) -> Result<()> {
+    let socket = resolve_socket_path(None);
     prepare_socket_path(&socket).await?;
     let listener = UnixListener::bind(&socket)?;
     #[cfg(unix)]
@@ -1597,12 +2226,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     }
     let saved_path = state_path();
-    let saved_state = load_state(&saved_path)?;
+    let saved_state = match policy {
+        Some(path) if initial => load_policy(path)?,
+        Some(path) => load_policy(path).unwrap_or_else(|_| State {
+            operator_managed: true,
+            ..Default::default()
+        }),
+        None => load_state(&saved_path)?,
+    };
     let relay_enabled = saved_state.relay_enabled;
     let paired_peers = saved_state.paired_peers.clone();
     let state = Arc::new(Mutex::new(saved_state));
     let path = Arc::new(saved_path);
-    let network = load_network_runtime().await?;
+    let disabled = policy.is_some() && paired_peers.is_empty();
+    let network = if disabled {
+        None
+    } else {
+        load_network_runtime(&paired_peers, &path).await?
+    };
+    let certificate = network
+        .as_ref()
+        .map(|n| n.cert_path.clone())
+        .or_else(|| std::env::var_os("FREEBORN_MESH_TLS_CERT").map(PathBuf::from));
+    let cert_version = || {
+        certificate
+            .as_ref()
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                (m.ino(), m.modified().ok())
+            })
+    };
+    let loaded_cert = cert_version();
+    if let Some(peer_id) = network.as_ref().map(|n| n.identity.peer_id()) {
+        let _ = AUTO_PEER_ID.set(peer_id);
+        tracing::info!(peer = %peer_id_string(peer_id), "local peer identity ready");
+    } else {
+        match load_or_create_auto_peer_id(&path) {
+            Ok(peer_id) => {
+                let _ = AUTO_PEER_ID.set(peer_id);
+                tracing::info!(peer = %peer_id_string(peer_id), "local peer identity ready");
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to load or generate local peer identity");
+                return Err(err);
+            }
+        }
+    }
+    if let Some(state_dir) = path.parent() {
+        let seed_path = std::env::var_os("FREEBORN_MESH_IDENTITY_SEED")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_dir.join("identity.seed"));
+        if let Ok(seed) = read_verified_seed(&seed_path) {
+            let storage_key = messages::derive_storage_key(&seed);
+            if let Err(err) = message_store().init(state_dir, storage_key) {
+                tracing::warn!(error = %err, "could not initialize local message store");
+            }
+        }
+    }
     if relay_enabled {
         let network = network
             .as_ref()
@@ -1617,8 +2298,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         tokio::spawn(run_incoming(Arc::clone(network), Arc::clone(&state)));
     }
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = tokio::select! {
+            biased;
+            _=tick.tick()=>{
+                let changed = match policy {
+                    Some(file) => policy_changed(file, &*state.lock().await),
+                    None => false,
+                };
+                if changed && relay_enabled && loaded_cert == cert_version()
+                    && let (Some(file),Some(runtime))=(policy,&network)
+                    && let Ok(next)=load_policy(file) && next.relay_enabled {
+                    reconcile_relay(runtime,&state,next).await?;
+                    continue;
+                }
+                if changed || (!disabled && loaded_cert != cert_version()) {
+                    if let Some(runtime) = &network {
+                        if let Some(relay) = &runtime.relay {
+                            relay.client.close();
+                        }
+                        if let Some(listener) = &runtime.quic_listener {
+                            listener.close();
+                        }
+                        if relay_enabled && let Some(relay) = &runtime.relay {
+                            stop_relay_workers(runtime).await;
+                            relay.client.drain().await;
+                        }
+                    }
+                    return Ok(());
+                }
+                continue;
+            }
+            accepted=listener.accept()=>accepted?,
+        };
         let state = Arc::clone(&state);
         let path = Arc::clone(&path);
         let network = network.clone();
@@ -1697,6 +2411,51 @@ mod tests {
     }
 
     #[test]
+    fn inactive_transport_status_marks_last_session_as_historical() {
+        let session = SessionStatus {
+            peer_id: "peer-id".into(),
+            transport: "quic".into(),
+            route: "relay".into(),
+            key_exchange: "X25519MLKEM768".into(),
+            key_exchange_evidence: "observed".into(),
+        };
+
+        assert_eq!(
+            format_transport_session(0, Some(&session)),
+            "inactive; last_authenticated_session=authenticated peer=peer-id transport=quic route=relay kex=X25519MLKEM768 evidence=observed"
+        );
+        assert_eq!(
+            format_transport_session(1, Some(&session)),
+            "authenticated peer=peer-id transport=quic route=relay kex=X25519MLKEM768 evidence=observed"
+        );
+        assert_eq!(format_transport_session(0, None), "not_started");
+    }
+
+    #[test]
+    fn trust_set_rejects_empty_corrupt_and_mixed_material() -> Result<()> {
+        let cert = include_bytes!("../../weave-transport/tests/fixtures/test-cert.pem");
+        let key = include_bytes!("../../weave-transport/tests/fixtures/test-key.pem");
+        let invalid = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert_eq!(trust_anchors(cert.as_slice())?.len(), 1);
+        assert!(trust_anchors(&[][..]).is_err());
+        for bad in [invalid.as_slice(), key.as_slice()] {
+            let mixed = [cert.as_slice(), bad].concat();
+            assert!(trust_anchors(mixed.as_slice()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_ambiguous_policy_fields() {
+        for bytes in [
+            r#"{"version":1,"paired_peers":[],"relay_enabled":true,"relay_enabled":false}"#,
+            r#"{"version":1,"paired_peers":[],"relay_enabled":true,"unsupported":true}"#,
+        ] {
+            assert!(serde_json::from_str::<SavedState>(bytes).is_err());
+        }
+    }
+
+    #[test]
     fn peer_transport_rejects_public_addresses() {
         assert!(is_private_or_local("127.0.0.1".parse().unwrap()));
         assert!(is_private_or_local("172.31.243.3".parse().unwrap()));
@@ -1715,12 +2474,12 @@ mod tests {
         ipv4[16..20].copy_from_slice(&[10, 240, 0, 2]);
         assert!(looks_like_ip_packet(&ipv4));
         assert_eq!(
-            packet_ipv4_source(&ipv4),
-            Some(Ipv4Addr::new(10, 240, 0, 1))
+            packet_source(&ipv4),
+            Some(Ipv4Addr::new(10, 240, 0, 1).into())
         );
         assert_eq!(
-            packet_ipv4_destination(&ipv4),
-            Some(Ipv4Addr::new(10, 240, 0, 2))
+            packet_destination(&ipv4),
+            Some(Ipv4Addr::new(10, 240, 0, 2).into())
         );
         assert!(!looks_like_ip_packet(
             b"encrypted text that happens to be long enough"
@@ -1746,12 +2505,12 @@ mod tests {
         assert_eq!(route_for_packet(&packet, &routes), Some(peer_b.as_str()));
         assert!(is_local_tun_packet(
             &packet,
-            Some(Ipv4Addr::new(10, 240, 0, 1)),
+            Some(Ipv4Addr::new(10, 240, 0, 1).into()),
             &routes,
         ));
         assert!(!is_local_tun_packet(
             &packet,
-            Some(Ipv4Addr::new(10, 240, 0, 9)),
+            Some(Ipv4Addr::new(10, 240, 0, 9).into()),
             &routes,
         ));
         let inbound = [
@@ -1759,20 +2518,59 @@ mod tests {
         ];
         assert!(is_peer_tun_packet(
             &inbound,
-            Some(Ipv4Addr::new(10, 240, 0, 3)),
-            Some(Ipv4Addr::new(10, 240, 0, 1)),
+            Some(Ipv4Addr::new(10, 240, 0, 3).into()),
+            Some(Ipv4Addr::new(10, 240, 0, 1).into()),
         ));
         assert!(!is_peer_tun_packet(
             &inbound,
-            Some(Ipv4Addr::new(10, 240, 0, 4)),
-            Some(Ipv4Addr::new(10, 240, 0, 1)),
+            Some(Ipv4Addr::new(10, 240, 0, 4).into()),
+            Some(Ipv4Addr::new(10, 240, 0, 1).into()),
         ));
         packet[16..20].copy_from_slice(&[10, 240, 0, 9]);
         assert_eq!(route_for_packet(&packet, &routes), None);
         assert_eq!(
-            packet_ipv4_source(&packet),
-            Some(Ipv4Addr::new(10, 240, 0, 1))
+            packet_source(&packet),
+            Some(Ipv4Addr::new(10, 240, 0, 1).into())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn auto4_routes_only_known_hosts() -> Result<()> {
+        let local = auto_ipv4(Identity::from_seed([8; 32]).peer_id());
+        let peer = Identity::from_seed([9; 32]).peer_id();
+        let id = peer_id_string(peer);
+        let paired = HashSet::from([id.clone()]);
+        let routes = auto_routes(local, &paired)?;
+        assert_eq!(routes[&id], auto_ipv4(peer));
+        assert!(auto_routes(routes[&id], &paired).is_err());
+        let IpAddr::V4(ip) = routes[&id] else {
+            unreachable!()
+        };
+        assert!(ipv4_in_prefix(ip, Ipv4Addr::new(10, 240, 0, 0), 16));
+        Ok(())
+    }
+
+    #[test]
+    fn auto6_checks_both_endpoints() -> Result<()> {
+        let local = auto_address(Identity::from_seed([15; 32]).peer_id());
+        let peer = Identity::from_seed([16; 32]).peer_id();
+        let id = peer_id_string(peer);
+        let routes = auto_routes(local, &HashSet::from([id.clone()]))?;
+        let (IpAddr::V6(a), IpAddr::V6(b)) = (local, auto_address(peer)) else {
+            unreachable!()
+        };
+        let mut packet = [0; 40];
+        packet[0] = 0x60;
+        packet[8..24].copy_from_slice(&a.octets());
+        packet[24..].copy_from_slice(&b.octets());
+        assert_eq!(route_for_packet(&packet, &routes), Some(id.as_str()));
+        assert!(is_peer_tun_packet(&packet, Some(local), Some(b.into())));
+        packet[23] ^= 1;
+        assert!(!is_peer_tun_packet(&packet, Some(local), Some(b.into())));
+        packet[39] ^= 1;
+        assert_eq!(route_for_packet(&packet, &routes), None);
+        assert!(auto_routes(b.into(), &HashSet::from([id])).is_err());
         Ok(())
     }
 
@@ -1908,6 +2706,76 @@ mod tests {
         assert!(!sessions.lock().await.contains_key("peer"));
     }
 
+    #[tokio::test]
+    async fn operator_policy_replaces_pairings_and_blocks_local_edits() -> Result<()> {
+        let path = temporary_state_path("operator");
+        assert!(load_policy(&path).is_err());
+        let mut previous = None;
+        for seed in [41, 42] {
+            let peer = peer_id_string(Identity::from_seed([seed; 32]).peer_id());
+            let state = State {
+                paired_peers: HashSet::from([peer.clone()]),
+                relay_enabled: true,
+                ..Default::default()
+            };
+            persist_state(&path, &state)?;
+            let loaded = load_policy(&path)?;
+            assert!(!policy_changed(&path, &loaded));
+            let empty = State {
+                operator_managed: true,
+                ..Default::default()
+            };
+            assert!(policy_changed(&path, &empty));
+            fs::write(&path, b"invalid")?;
+            assert!(policy_changed(&path, &loaded));
+            assert!(!policy_changed(&path, &empty));
+            assert!(
+                !dispatch(
+                    Request {
+                        command: "relay".into(),
+                        value: Some("off".into())
+                    },
+                    &Mutex::new(empty),
+                    &path
+                )
+                .await
+                .ok
+            );
+            persist_state(&path, &state)?;
+            assert_eq!(loaded.paired_peers, state.paired_peers);
+            if let Some(old) = previous {
+                let locked = Mutex::new(loaded);
+                for (command, value) in [
+                    ("pair", Some(old)),
+                    ("relay", Some("off".into())),
+                    ("discover", Some("on".into())),
+                    ("messages.clear", None),
+                    (
+                        "storage.set_mode",
+                        Some(r#"{"mode":"ram_only","migrate":false,"wipe_disk":true}"#.into()),
+                    ),
+                ] {
+                    assert!(
+                        !dispatch(
+                            Request {
+                                command: command.into(),
+                                value,
+                            },
+                            &locked,
+                            &path
+                        )
+                        .await
+                        .ok
+                    );
+                }
+                assert!(load_policy(&path)?.relay_enabled);
+            }
+            previous = Some(peer);
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
     #[test]
     fn state_survives_restart_with_private_file_permissions() -> std::io::Result<()> {
         let directory = fs::canonicalize(std::env::temp_dir())?
@@ -1922,6 +2790,7 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let state = State {
+            operator_managed: false,
             paired_peers: HashSet::from([peer]),
             relay_enabled: true,
             last_session: None,
@@ -2032,5 +2901,103 @@ mod tests {
         assert!(fs::symlink_metadata(&socket_path)?.file_type().is_socket());
         drop(listener);
         fs::remove_dir_all(directory)
+    }
+
+    #[test]
+    fn auto_identity_creates_0600_seed_and_persists() -> Result<()> {
+        let dir = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("mesh-auto-id-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        create_private_directory(&dir)?;
+        let state_path = dir.join("state.json");
+        let first = load_or_create_auto_peer_id(&state_path)?;
+        let seed_path = dir.join("identity.seed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&seed_path)?.permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let second = load_or_create_auto_peer_id(&state_path)?;
+        assert_eq!(first, second);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn auto_identity_rejects_symlink_and_broad_permissions() -> Result<()> {
+        let dir = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("mesh-auto-id-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        create_private_directory(&dir)?;
+        let real = dir.join("real.seed");
+        fs::write(&real, [0x42u8; 32])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o644))?;
+            assert!(read_verified_seed(&real).is_err());
+
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o600))?;
+            let link = dir.join("link.seed");
+            std::os::unix::fs::symlink(&real, &link)?;
+            assert!(read_verified_seed(&link).is_err());
+        }
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn auto_tls_generates_0600_key_valid_cert_and_fingerprint() -> Result<()> {
+        let dir = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("mesh-auto-tls-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        create_private_directory(&dir)?;
+        let (cert_path, key_path) = ensure_auto_tls_certs(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&key_path)?.permissions().mode() & 0o777, 0o600);
+        }
+        let certs = load_certificates(&cert_path)?;
+        let fp = cert_sha256_fingerprint(&certs);
+        assert_eq!(fp.len(), 64);
+        assert!(
+            fp.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        let _ = load_private_key(&key_path)?;
+        // Subsequent call reuses existing cert/key.
+        let (cert2, key2) = ensure_auto_tls_certs(&dir)?;
+        assert_eq!(cert_path, cert2);
+        assert_eq!(key_path, key2);
+        assert_eq!(cert_sha256_fingerprint(&load_certificates(&cert2)?), fp);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))?;
+            assert!(ensure_auto_tls_certs(&dir).is_err());
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_and_listen_port_policy_allows_unprivileged_and_443() {
+        assert!(!is_allowed_direct_port(0));
+        assert!(!is_allowed_direct_port(80));
+        assert!(!is_allowed_direct_port(1023));
+        assert!(is_allowed_direct_port(443));
+        assert!(is_allowed_direct_port(1024));
+        assert!(is_allowed_direct_port(4433));
+        assert!(is_allowed_direct_port(54321));
+
+        assert!(is_allowed_listen_port(0));
+        assert!(!is_allowed_listen_port(80));
+        assert!(is_allowed_listen_port(443));
+        assert!(is_allowed_listen_port(4433));
     }
 }

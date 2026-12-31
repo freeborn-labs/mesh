@@ -314,6 +314,42 @@ mod tests {
         Ok(())
     }
 
+    async fn paired_sessions() -> Result<(PeerSession, PeerSession)> {
+        let a = Identity::from_seed([61; 32]);
+        let b = Identity::from_seed([62; 32]);
+        let (left, right) = memory_pair();
+        let (tx, rx) = tokio::join!(
+            PeerSession::initiate(left, &a, b.peer_id()),
+            PeerSession::accept(right, &b, Some(a.peer_id()))
+        );
+        Ok((tx?, rx?))
+    }
+
+    #[tokio::test]
+    async fn ordered_session_rejects_replay_and_reordering_without_consuming_next_frame()
+    -> Result<()> {
+        let (tx, rx) = paired_sessions().await?;
+        let first = tx.encrypt_data(b"first").await?;
+        let second = tx.encrypt_data(b"second").await?;
+        assert!(rx.decrypt_data(&second).await.is_err());
+        assert_eq!(rx.decrypt_data(&first).await?, b"first");
+        assert!(rx.decrypt_data(&first).await.is_err());
+        assert_eq!(rx.decrypt_data(&second).await?, b"second");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prior_session_ciphertext_fails_even_with_current_route() -> Result<()> {
+        let (old, _) = paired_sessions().await?;
+        let mut frame = Frame::decode(&old.encrypt_data(b"previous").await?)?;
+        let (tx, rx) = paired_sessions().await?;
+        frame.header.routing_id = rx.route_id;
+        assert!(rx.decrypt_data(&frame.encode()?).await.is_err());
+        let current = tx.encrypt_data(b"current").await?;
+        assert_eq!(rx.decrypt_data(&current).await?, b"current");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn peer_session_rejects_a_non_paired_identity() {
         let initiator_identity = Identity::from_seed([51; 32]);

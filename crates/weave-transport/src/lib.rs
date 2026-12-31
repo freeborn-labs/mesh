@@ -11,8 +11,23 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use weave_proto::{Frame, MAX_CONTROL_FRAME};
 
+pub mod pem;
 mod session;
 pub use session::PeerSession;
+
+/// Integration seam for protecting underlying transport sockets from VPN routing loops
+/// (for example via Android `VpnService.protect(fd)`).
+#[cfg(unix)]
+pub trait SocketProtector: Send + Sync {
+    fn protect(&self, fd: std::os::unix::io::RawFd) -> std::io::Result<()>;
+}
+
+/// Integration seam for protecting underlying transport sockets from VPN routing loops
+/// (for example via Android `VpnService.protect(fd)`).
+#[cfg(not(unix))]
+pub trait SocketProtector: Send + Sync {
+    fn protect(&self, fd: i32) -> std::io::Result<()>;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportKind {
@@ -131,17 +146,50 @@ pub struct QuicTransport {
 }
 
 impl QuicTransport {
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"configuration changed");
+    }
+
+    pub async fn drain(&self) {
+        let _ = tokio::time::timeout(Duration::from_millis(250), self.endpoint.wait_idle()).await;
+    }
+
+    pub fn relay_client(
+        bind: SocketAddr,
+        roots: rustls::RootCertStore,
+        server_name: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        Self::configured_client(bind, roots, server_name, true)
+    }
+
     pub fn client(
         bind: SocketAddr,
         roots: rustls::RootCertStore,
         server_name: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        Self::configured_client(bind, roots, server_name, false)
+    }
+
+    fn configured_client(
+        bind: SocketAddr,
+        roots: rustls::RootCertStore,
+        server_name: impl Into<String>,
+        relay: bool,
     ) -> Result<Self, TransportError> {
         let tls = (*tls13_client_config(roots)?).clone();
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|error| TransportError::Quic(error.to_string()))?;
         let mut endpoint =
             Endpoint::client(bind).map_err(|error| TransportError::Bind(error.to_string()))?;
-        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let mut client = quinn::ClientConfig::new(Arc::new(crypto));
+        if relay {
+            let mut transport = quinn::TransportConfig::default();
+            transport
+                .max_idle_timeout(Some(quinn::VarInt::from_u32(5000).into()))
+                .keep_alive_interval(Some(Duration::from_millis(1500)));
+            client.transport_config(Arc::new(transport));
+        }
+        endpoint.set_default_client_config(client);
         Ok(Self {
             endpoint,
             server_name: server_name.into(),
@@ -309,6 +357,16 @@ struct QuicLink {
 
 #[async_trait]
 impl Link for QuicLink {
+    async fn negotiated_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        // Quinn's internal accessor assumes the TLS handshake has completed.
+        let data = self
+            .connection
+            .handshake_data()?
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .ok()?;
+        Some(data.negotiated_key_exchange_group)
+    }
+
     fn kind(&self) -> TransportKind {
         TransportKind::Quic
     }

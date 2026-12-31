@@ -29,6 +29,8 @@ The latest workspace checks after relay/TUN integration passed:
 
 After the reconnect cleanup fix, the complete gate passed again: formatting, workspace check, all 32 workspace tests (including the new stale-session cleanup regression), strict Clippy, rustdoc with warnings denied, and `git diff --check`.
 
+The current local working tree passes formatting, all 40 workspace tests, strict Clippy with warnings denied, rustdoc with warnings denied, and `git diff --check`. The additional tests reject empty, malformed, or mixed certificate/private-key trust input; reject replayed and reordered ordered-session ciphertext without consuming the next valid frame; and reject ciphertext from a prior session even when its routing ID is rewritten. These are local tests; the OrbStack proofs below were not rerun for these test-only changes.
+
 The TLS tests assert that the configured provider contains only `X25519MLKEM768` and reject a classical `X25519`-only TLS peer in both client/server orientations.
 
 ## Relay disconnect and reconnect lifecycle
@@ -73,13 +75,70 @@ Four OrbStack containers ran on `weave-multipath-proof`, an internal bridge netw
 
 Peer A configured routes for B at `10.240.0.2` and C at `10.240.0.3`; B and C each configured A at `10.240.0.1`. Status reported two active authenticated QUIC relay sessions on A, one on B and one on C, all with `kex=X25519MLKEM768 evidence=provider-restricted`. A TCP client sent an 18-byte test message to B's TUN address and received an exact echo (`ack=matched`), then repeated the exchange through C's TUN address with the same result. The relay forwarded opaque Noise-encrypted peer traffic. This verifies destination-based selection across two active paired peers, address validation and bidirectional TUN delivery without a default route or public traffic.
 
+## Automatic IPv6 and operator revocation proof
+
+At `05b359d`, a locked offline Linux workspace build ran on OrbStack. Two peers and a token-free relay used an internal bridge (172.30.212.0/24). Peers had only NET_ADMIN and access to /dev/net/tun. The relay had all capabilities dropped. A's IPv4 routing table contained only the internal subnet.
+
+Each peer loaded the other's Ed25519 ID from private operator policy. Both reported one authenticated relay session with `kex=X25519MLKEM768 evidence=observed`. A text acknowledgement succeeded. A TCP connection from A to B's automatic IPv6 address on port 41000 returned the exact 10 bytes sent. After restarting A with B replaced by a third identity, A retained its IPv6 address, showed zero sessions and refused a send to B with exit 2 and a local allowlist error. This tests startup replacement only. The temporary containers and network were removed.
+
+## Packet transport decision
+
+Snow's ordered `TransportState` advances implicit counters. A missing QUIC datagram would leave the next ciphertext out of sequence. Snow also offers stateless transport, but requires caller-supplied nonces. The current wire format and relay do not negotiate a separate datagram session or provide replay handling. Before changing delivery, agree on a versioned packet transport with a reviewed library handling independent packet authentication and replay protection, relay forwarding and MTU limits. Keep the ordered stream until loss, duplication and reordering tests pass.
+
+## Local core follow-up
+
+The workspace passed formatting, locked check, 36 tests, strict Clippy and rustdoc. The Linux build passed offline. A relay regression test saturated the queue, verified ordered delivery after capacity returned and rejected stale slot traffic. Pending stream reads now survive other relay events. Failed pairing timeouts release the slot.
+
+Separate internal OrbStack runs with two peers and one relay passed for auto4 and auto6. Both showed observed X25519MLKEM768 on each peer, text acknowledgement, a matching 10-byte TCP echo and local rejection of the removed peer after restart. The auto4 run also rejected direct endpoint fields with exit 2. A further auto4 run used certificates from provision_local.py and checked private permissions and seed length. The harness supplied separate peer identity seeds for that run. No public network or deployment was used.
+
+## Live policy and local certificate refresh
+
+The local readiness run passed formatting, workspace check, 36 tests, strict Clippy and rustdoc. The locked offline Linux build passed. In an internal three-container OrbStack run, a paired auto4 TCP echo succeeded before policy replacement. Removing the active peer produced zero active sessions and an allowlist rejection. Malformed policy suspended IPC operations and removed the wvtun0 route. Restoring the original policy produced another authenticated relay acknowledgement with the same daemon PID. The original recovery delay is measured below.
+
+A separate direct QUIC run on port 443 succeeded before and after renewing a helper-generated certificate with the original trust file. A rustls TCP client using the original trust anchor matched the served leaf bytes to the new file. The daemon PID and private key stayed unchanged. A mismatched key prevented renewal and left the certificate intact. These were temporary live harnesses.
+
+Quinn datagrams protect the hop to the relay. They do not provide peer replay protection across an opaque relay. Snow's stateless API takes an explicit u64 nonce on both reads and writes. Interoperability decisions still include capability negotiation, a distinct peer datagram security context, authenticated sequence encoding, replay window and reset rules on reconnect, and handling packets larger than the smaller hop's datagram budget after relay encapsulation. No custom cryptography was added.
+
+## Selective relay membership
+
+A four-container OrbStack test removed B from A while an established TCP connection from A to C carried matching echoes across the change. A then rejected B, suspended networking for malformed policy and recovered after valid policy returned. A separate five-container test used the local operator helper to replace B with fresh D in one policy write. A retained the TCP connection to C, refused B locally and received an authenticated relay acknowledgement from D with observed X25519MLKEM768. No process restart or public egress was required. Both tests used automatic IPv4 over an internal bridge. The temporary containers were removed. The locked Linux build, 36 Rust tests, formatting, strict Clippy, rustdoc and `python3 -B -m unittest test_operator_policy` passed.
+
+For a future datagram version, prefer evaluating an established end-to-end packet protocol with built-in replay protection inside the relay. Require authenticated capability and version agreement bound to the paired Noise session, disable early data, specify a packet size budget and test duplicate, reordered, lost and previous-session packets. Existing v1 peers must keep ordered delivery. A hop-only Quinn datagram cannot supply end-to-end replay protection.
+
+## Relay recovery measurements
+
+On an internal three-container OrbStack network, the same timing harness measured elapsed host monotonic time to the first authenticated relay text acknowledgement. It polled daemon status with a 100 ms delay between attempts. Times include container command overhead. The policy timer started immediately before restoring a valid file after confirming suspension and TUN removal. The crash timer started after forcibly stopping the peer daemon, immediately before launching it again.
+
+| Scenario | Before (5889e19) | Updated run 1 | Updated run 2 |
+| --- | ---: | ---: | ---: |
+| Restore policy | 29.427 s | 1.026 s | 0.908 s |
+| Restart after abrupt termination | 30.436 s | 5.577 s | 5.385 s |
+
+The second updated run also received an acknowledgement after eight seconds without application traffic. Each run verified an IPv4 TUN echo and direct-field rejection in relay mode. The timing samples are local observations, not a recovery guarantee. Shorter idle detection adds keepalive traffic and can cause reconnects during sustained loss. The relay change does not shorten direct transport timeouts. See TRANSPORT_POLICY.md for the proposed managed distribution, recovery authority and datagram decisions.
+
 ## Remaining gaps
 
-- TUN peer routes are manually configured and IPv4-only; automatic address assignment and IPv6 routing are not implemented.
+- Manual or automatic IPv4 and automatic IPv6 are separate modes. The new auto6 tests cover address mapping, spoofed sources, unknown destinations and collisions.
+- Operator policy tests cover replacement on reload and refusal of CLI changes. Policy distribution across devices still requires external coordination.
+- Both loopback QUIC relay tests checked the negotiated group at both ends. The earlier container runs used the previous build.
 - Peer application data uses the reliable QUIC stream, including TUN packets, to preserve Noise counter order. Datagram packet transport and congestion/performance tuning remain open.
 - Managed relay enrollment, credential issuance/revocation, persistence, and production lifecycle controls are not implemented. Self-hosting has no Freeborn account or credential dependency; the optional token is operator supplied.
-- Quinn does not expose the negotiated key exchange group through the current API. QUIC status reports the hybrid-only provider policy rather than claiming to observe the group. TLS/TCP status reports the group observed in the established rustls connection.
+- QUIC and TLS/TCP status require an observed X25519MLKEM768 group. Quinn 0.11.12 exposes it via the internal `__rustls-post-quantum-test` feature. Recheck the accessor and relay handshake tests before upgrading. Earlier OrbStack results reflect the previous build.
 - No background QUIC upgrade, production relay enrollment, GUI integration, or deployment has been demonstrated.
 - The proof uses temporary self-signed certificates and a private container network; certificate issuance, device enrollment, and operation across public networks remain out of scope.
+
+## Open-item closure map
+
+| Item | Impact and current evidence | Closure dependency |
+| --- | --- | --- |
+| Managed relay enrollment and credential lifecycle | Managed enrollment, issuance, persistence, and revocation are not implemented. Current self-hosted relay is operator-configured and does not contact Freeborn services. | Product and service design, service credentials and production security review. Keep separate from self-hosting. |
+| Coordinated policy distribution | Local policy replacement and active-session revocation are tested; cross-device distribution is absent. | A trusted account/control plane and a defined device authorization and recovery model. |
+| End-to-end datagrams | Peer traffic uses ordered reliable streams because Noise transport counters are ordered. Unit tests cover replay, reordering, and prior-session ciphertext rejection on this stream path. | Versioned wire negotiation, reviewed packet security/replay handling, relay forwarding and MTU rules, then loss/reorder live tests. Do not switch to Quinn hop datagrams as a substitute. |
+| Background direct QUIC upgrade and performance tuning | Direct and relay transports work in isolated Linux proofs; background upgrade and comparative performance are not demonstrated. | Transport policy and migration design, followed by measured tests under loss and path changes. |
+| GUI integration | The core and CLI are implemented in the workspace; no current GUI integration proof is recorded. | Separate application integration work and platform-specific testing. |
+| Production certificates and public networks | Current proofs use temporary certificates and private OrbStack networks. They do not establish public-network reachability or production certificate lifecycle. | Production certificate issuance, deployment/network access, and external integration tests. |
+| Quinn negotiated-group accessor | Current code reads the negotiated group through Quinn 0.11.12's `__rustls-post-quantum-test` accessor and tests the hybrid result. | Recheck API availability and both-end handshake evidence on every Quinn upgrade. |
+
+The proof owner reports fresh locked offline Rust 1.91 Linux builds and full IPv4/IPv6 relay/TUN reruns passing at `9129198` and `47a802c`. Separate negative checks against `9129198` confirmed relay mode refused direct fallback when the relay was absent while the peer listener remained reachable, and startup rejected an empty trust file. In a targeted trust replacement check, relay A was trusted and authenticated; replacing it with relay B at the same IP and SAN but a different certificate fingerprint left zero active sessions while direct TCP remained reachable, and the send refused direct fallback. This is consistent with rejection of an untrusted certificate, but the TLS verifier reason was inferred because diagnostics were not emitted. The check also showed `transport_session` retained previous metadata while `sessions_active=0`; status should clarify that the retained metadata is historical, not an active session.
 
 The initial iroh-based hybrid handshake note was superseded by this custom rustls/Noise implementation. The feature branch and review PR contain the implementation; no deployment was performed.

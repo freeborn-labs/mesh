@@ -16,4 +16,4 @@ jobs:
         with:
           components: rustfmt
       - name: Run PR readiness checks
-        run: python3 PR_ready.py --ci
+        run: python3 pr_ready.py --ci

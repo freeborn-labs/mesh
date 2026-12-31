@@ -6,6 +6,7 @@ members = [
     "crates/weave-transport",
     "crates/weave-tun",
     "crates/weave-relay",
+    "crates/mesh-ipc",
     "crates/mesh-daemon",
     "crates/mesh-cli",
 ]
@@ -24,7 +25,7 @@ blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 postcard = { version = "1", features = ["alloc"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "__rustls-post-quantum-test"] }
 rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,6 +37,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
 tracing = "0.1"
 tun-rs = { version = "2", features = ["async"] }
+mesh-ipc = { path = "crates/mesh-ipc" }
 weave-crypto = { path = "crates/weave-crypto" }
 weave-proto = { path = "crates/weave-proto" }
 weave-transport = { path = "crates/weave-transport" }

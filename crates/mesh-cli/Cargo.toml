@@ -10,8 +10,8 @@ name = "freeborn-mesh"
 path = "src/main.rs"
 
 [dependencies]
-anyhow.workspace = true
 clap.workspace = true
+mesh-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
