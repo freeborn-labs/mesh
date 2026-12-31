@@ -416,19 +416,9 @@ async fn dispatch_send(
         Some(peer_id) => peer_id,
         None => return error("paired PeerId is invalid"),
     };
-    let mut roots = rustls::RootCertStore::empty();
-    let certificates =
-        match rustls_pemfile::certs(&mut BufReader::new(peer_certificate_pem.as_bytes()))
-            .collect::<std::result::Result<Vec<_>, _>>()
-        {
-            Ok(certificates) if !certificates.is_empty() => certificates,
-            _ => return error("peer certificate is invalid"),
-        };
-    for certificate in certificates {
-        if roots.add(certificate).is_err() {
-            return error("peer certificate is invalid");
-        }
-    }
+    let Ok(roots) = trust_anchors(peer_certificate_pem.as_bytes()) else {
+        return error("peer certificate is invalid");
+    };
     let quic = match QuicTransport::client(
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         roots.clone(),
@@ -1385,6 +1375,18 @@ fn route_for_packet<'a>(packet: &[u8], routes: &'a HashMap<String, IpAddr>) -> O
         .find_map(|(peer, address)| (*address == destination).then_some(peer.as_str()))
 }
 
+fn trust_anchors(mut input: impl std::io::BufRead) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    for item in rustls_pemfile::read_all(&mut input) {
+        let rustls_pemfile::Item::X509Certificate(cert) = item? else {
+            anyhow::bail!("expected only certificates");
+        };
+        roots.add(cert)?;
+    }
+    anyhow::ensure!(!roots.is_empty(), "empty trust set");
+    Ok(roots)
+}
+
 fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
     let address = std::env::var("FREEBORN_MESH_RELAY_ADDRESS").ok();
     let name = std::env::var("FREEBORN_MESH_RELAY_SERVER_NAME").ok();
@@ -1416,18 +1418,8 @@ fn load_relay_runtime() -> Result<Option<Arc<RelayRuntime>>> {
     if token.as_ref().is_some_and(|token| token.len() < 32) {
         anyhow::bail!("FREEBORN_MESH_RELAY_TOKEN must contain at least 32 bytes when set");
     }
-    let certificate_file = File::open(certificate)?;
-    let certificates = rustls_pemfile::certs(&mut BufReader::new(certificate_file))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if certificates.is_empty() {
-        anyhow::bail!("relay certificate file is empty");
-    }
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in certificates {
-        roots
-            .add(certificate)
-            .context("invalid relay certificate")?;
-    }
+    let roots = trust_anchors(BufReader::new(File::open(certificate)?))
+        .context("invalid relay trust file")?;
     let client = QuicTransport::relay_client(
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         roots,
@@ -1904,6 +1896,20 @@ mod tests {
                     .map_or(0, |duration| duration.as_nanos())
             ))
             .join("state.json")
+    }
+
+    #[test]
+    fn trust_set_rejects_empty_corrupt_and_mixed_material() -> Result<()> {
+        let cert = include_bytes!("../../weave-transport/tests/fixtures/test-cert.pem");
+        let key = include_bytes!("../../weave-transport/tests/fixtures/test-key.pem");
+        let invalid = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert_eq!(trust_anchors(cert.as_slice())?.len(), 1);
+        assert!(trust_anchors(&[][..]).is_err());
+        for bad in [invalid.as_slice(), key.as_slice()] {
+            let mixed = [cert.as_slice(), bad].concat();
+            assert!(trust_anchors(mixed.as_slice()).is_err());
+        }
+        Ok(())
     }
 
     #[test]
