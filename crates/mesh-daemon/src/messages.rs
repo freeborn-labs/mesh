@@ -32,13 +32,19 @@ fn check_private_regular_file(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect {}", path.display()))?;
     if !meta.file_type().is_file() {
-        anyhow::bail!("{} must be a regular file (symlinks rejected)", path.display());
+        anyhow::bail!(
+            "{} must be a regular file (symlinks rejected)",
+            path.display()
+        );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o077 != 0 {
-            anyhow::bail!("{} permissions are too broad; expected 0600", path.display());
+            anyhow::bail!(
+                "{} permissions are too broad; expected 0600",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -89,11 +95,7 @@ fn record_aad(seq: u64) -> Vec<u8> {
     aad
 }
 
-fn encrypt_record(
-    key: &[u8; 32],
-    seq: u64,
-    msg: &StoredMessage,
-) -> Result<Vec<u8>> {
+fn encrypt_record(key: &[u8; 32], seq: u64, msg: &StoredMessage) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut nonce_bytes = [0u8; 24];
     getrandom::fill(&mut nonce_bytes)
@@ -163,7 +165,9 @@ fn read_encrypted_records(path: &Path, key: &[u8; 32]) -> Result<Vec<StoredMessa
                         aad: &aad,
                     },
                 )
-                .map_err(|_| anyhow::anyhow!("failed to decrypt message record (wrong key or tampered data)"))?,
+                .map_err(|_| {
+                    anyhow::anyhow!("failed to decrypt message record (wrong key or tampered data)")
+                })?,
         );
         let msg: StoredMessage = serde_json::from_slice(plaintext.as_slice())
             .context("invalid JSON inside encrypted message record")?;
@@ -313,7 +317,13 @@ impl MessageStore {
         Ok(())
     }
 
-    pub fn push(&self, peer_id: &str, direction: &str, text: &str, transport: &str) -> StoredMessage {
+    pub fn push(
+        &self,
+        peer_id: &str,
+        direction: &str,
+        text: &str,
+        transport: &str,
+    ) -> StoredMessage {
         self.push_with_ttl(peer_id, direction, text, transport, None)
     }
 
@@ -562,7 +572,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("freeborn-msg-test-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("freeborn-msg-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -591,7 +602,9 @@ mod tests {
         let key = derive_storage_key(&[9u8; 32]);
         let store = MessageStore::new_ram_only();
         store.init(&dir, key.clone()).unwrap();
-        store.set_mode(MessageStorageMode::RamOnly, false, true).unwrap();
+        store
+            .set_mode(MessageStorageMode::RamOnly, false, true)
+            .unwrap();
         store.push("peer_a", "in", "ephemeral", "direct");
         assert!(!dir.join(ENC_FILENAME).exists());
         assert!(!dir.join(JSONL_FILENAME).exists());
@@ -617,7 +630,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&jsonl).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(&jsonl).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
 
         // Switch Unencrypted -> Encrypted with migrate: deletes plaintext file!

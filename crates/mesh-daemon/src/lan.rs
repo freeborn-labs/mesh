@@ -181,9 +181,7 @@ fn run_worker(
                 let safe_listen_addr = beacon
                     .listen_addr
                     .filter(|s| s.parse::<std::net::SocketAddr>().is_ok());
-                let safe_fingerprint = beacon
-                    .cert_fingerprint
-                    .filter(|s| is_valid_hex64(s));
+                let safe_fingerprint = beacon.cert_fingerprint.filter(|s| is_valid_hex64(s));
                 if let Ok(mut map) = nearby.lock() {
                     map.insert(
                         beacon.peer_id,

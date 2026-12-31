@@ -57,8 +57,12 @@ fn load_or_create_seed_file(state_dir: &Path) -> Result<(PathBuf, zeroize::Zeroi
     getrandom::fill(&mut *seed)
         .map_err(|err| anyhow::anyhow!("OS CSPRNG failed while generating identity seed: {err}"))?;
 
-    ensure_private_parent(state_dir)
-        .with_context(|| format!("failed to prepare identity directory {}", state_dir.display()))?;
+    ensure_private_parent(state_dir).with_context(|| {
+        format!(
+            "failed to prepare identity directory {}",
+            state_dir.display()
+        )
+    })?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -117,10 +121,7 @@ fn ensure_auto_tls_certs(state_dir: &Path) -> Result<(PathBuf, PathBuf)> {
                 );
             }
             if !km.file_type().is_file() {
-                anyhow::bail!(
-                    "Mesh TLS key {} must be a regular file",
-                    key_path.display()
-                );
+                anyhow::bail!("Mesh TLS key {} must be a regular file", key_path.display());
             }
             secure_file_permissions(&km)
                 .with_context(|| format!("insecure permissions on {}", key_path.display()))?;
@@ -144,18 +145,20 @@ fn ensure_auto_tls_certs(state_dir: &Path) -> Result<(PathBuf, PathBuf)> {
             if e.kind() == std::io::ErrorKind::NotFound
                 && k.kind() == std::io::ErrorKind::NotFound => {}
         (Err(e), _) => {
-            return Err(e)
-                .with_context(|| format!("failed to inspect {}", cert_path.display()));
+            return Err(e).with_context(|| format!("failed to inspect {}", cert_path.display()));
         }
         (_, Err(e)) => {
-            return Err(e)
-                .with_context(|| format!("failed to inspect {}", key_path.display()));
+            return Err(e).with_context(|| format!("failed to inspect {}", key_path.display()));
         }
     }
 
     ensure_private_parent(state_dir)
         .with_context(|| format!("failed to prepare TLS directory {}", state_dir.display()))?;
-    let sans = vec!["localhost".to_owned(), "127.0.0.1".to_owned(), "::1".to_owned()];
+    let sans = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ];
     let certified = rcgen::generate_simple_self_signed(sans)
         .map_err(|err| anyhow::anyhow!("failed to generate self-signed TLS certificate: {err}"))?;
     let key_pem = zeroize::Zeroizing::new(certified.signing_key.serialize_pem());
@@ -576,7 +579,11 @@ async fn dispatch_with_network(
             }
         }
         "messages.list" => {
-            let peer_filter = request.value.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let peer_filter = request
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let list = message_store().list(peer_filter);
             match serde_json::to_string(&list) {
                 Ok(message) => Response { ok: true, message },
@@ -584,7 +591,11 @@ async fn dispatch_with_network(
             }
         }
         "messages.clear" => {
-            let peer_filter = request.value.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let peer_filter = request
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let cleared = message_store().clear(peer_filter);
             Response {
                 ok: true,
@@ -729,7 +740,13 @@ async fn dispatch_send(
         if relay_enabled {
             return error("relay mode enabled without configured relay; send refused");
         }
-        message_store().push_with_ttl(&peer_id_text, "out", &request.message, "local", request.ttl_secs);
+        message_store().push_with_ttl(
+            &peer_id_text,
+            "out",
+            &request.message,
+            "local",
+            request.ttl_secs,
+        );
         return Response {
             ok: true,
             message: "saved locally in message store (no remote transport configured)".into(),
@@ -766,7 +783,13 @@ async fn dispatch_send(
         }
         return match tokio::time::timeout(Duration::from_secs(12), response_receiver).await {
             Ok(Ok(Ok(message))) => {
-                message_store().push_with_ttl(&peer_id_text, "out", &outbound_text, "relay", outbound_ttl);
+                message_store().push_with_ttl(
+                    &peer_id_text,
+                    "out",
+                    &outbound_text,
+                    "relay",
+                    outbound_ttl,
+                );
                 Response { ok: true, message }
             }
             Ok(Ok(Err(message))) => error(&message),
@@ -866,7 +889,13 @@ async fn dispatch_send(
         }
         Err(_) => return error("timed out waiting for encrypted completion"),
     }
-    message_store().push_with_ttl(&peer_id_text, "out", &request.message, "direct", request.ttl_secs);
+    message_store().push_with_ttl(
+        &peer_id_text,
+        "out",
+        &request.message,
+        "direct",
+        request.ttl_secs,
+    );
     Response {
         ok: true,
         message: format!(
@@ -1210,11 +1239,7 @@ async fn remove_session_if_current(
     }
 }
 
-async fn handle_relay_message(
-    session: &PeerSession,
-    peer_id: &str,
-    payload: &[u8],
-) -> Result<()> {
+async fn handle_relay_message(session: &PeerSession, peer_id: &str, payload: &[u8]) -> Result<()> {
     match decode_relay_text(payload) {
         Some(RelayTextPacket::Request { id, message }) if !message.is_empty() => {
             tracing::info!(
@@ -1850,8 +1875,7 @@ fn format_raw_status(
         network
             .and_then(|n| n.tun_local_address)
             .map_or_else(|| "disabled".into(), |ip| ip.to_string()),
-        effective_local_peer_id(network)
-            .map_or_else(|| "unconfigured".into(), peer_id_string),
+        effective_local_peer_id(network).map_or_else(|| "unconfigured".into(), peer_id_string),
         if state.relay_enabled {
             "relay"
         } else {
@@ -2827,7 +2851,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&seed_path)?.permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(&seed_path)?.permissions().mode() & 0o777,
+                0o600
+            );
         }
         let second = load_or_create_auto_peer_id(&state_path)?;
         assert_eq!(first, second);
@@ -2873,7 +2900,10 @@ mod tests {
         let certs = load_certificates(&cert_path)?;
         let fp = cert_sha256_fingerprint(&certs);
         assert_eq!(fp.len(), 64);
-        assert!(fp.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(
+            fp.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
         let _ = load_private_key(&key_path)?;
         // Subsequent call reuses existing cert/key.
         let (cert2, key2) = ensure_auto_tls_certs(&dir)?;
