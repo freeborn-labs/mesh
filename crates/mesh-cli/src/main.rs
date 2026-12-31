@@ -662,6 +662,7 @@ async fn execute(cli: Cli) -> Result<i32, CliError> {
                 address,
                 server_name,
                 peer_certificate_pem,
+                ttl_secs: None,
             };
             let request = Request::send(&payload)
                 .map_err(|err| CliError::client(format!("failed to encode send payload: {err}")))?;
