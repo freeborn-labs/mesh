@@ -29,6 +29,8 @@ The latest workspace checks after relay/TUN integration passed:
 
 After the reconnect cleanup fix, the complete gate passed again: formatting, workspace check, all 32 workspace tests (including the new stale-session cleanup regression), strict Clippy, rustdoc with warnings denied, and `git diff --check`.
 
+The current local working tree passes formatting, all 40 workspace tests, strict Clippy with warnings denied, rustdoc with warnings denied, and `git diff --check`. The additional tests reject empty, malformed, or mixed certificate/private-key trust input; reject replayed and reordered ordered-session ciphertext without consuming the next valid frame; and reject ciphertext from a prior session even when its routing ID is rewritten. These are local tests; the OrbStack proofs below were not rerun for these test-only changes.
+
 The TLS tests assert that the configured provider contains only `X25519MLKEM768` and reject a classical `X25519`-only TLS peer in both client/server orientations.
 
 ## Relay disconnect and reconnect lifecycle
