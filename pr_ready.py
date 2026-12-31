@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 import subprocess
@@ -23,8 +24,9 @@ HARDCODED_PATH_PATTERN = re.compile(
     r")"
 )
 SKIP_PATH_PARTS = frozenset({".git", "target", "node_modules", "dist", "build", "__pycache__"})
-SKIP_FILENAMES = frozenset({"Cargo.lock", "package-lock.json", "pr_ready.py"})
+SKIP_FILENAMES = frozenset({"Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "pr_ready.py"})
 ALLOW_PATH_MARKER = "pr-ready: allow-path"
+IDEAL_PR_MAX_LINES = 1000
 
 
 def iter_repo_files() -> list[Path]:
@@ -99,6 +101,70 @@ def git_output(*args: str) -> str:
     return result.stdout.strip()
 
 
+def check_pr_size(base_ref: str) -> tuple[bool, str, str]:
+    """Report PR diff size against base_ref; <1,000 changed lines is ideal (advisory warning)."""
+    print(f"\n[pr size] comparing against {base_ref}", flush=True)
+    result = subprocess.run(
+        ["git", "diff", "--numstat", f"{base_ref}...HEAD"],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        err = result.stderr.strip() or f"git diff against {base_ref} failed"
+        print(f"[WARN] pr size skipped: {err}")
+        return True, "WARN", f"Skipped ({err})"
+
+    total_added = 0
+    total_deleted = 0
+    files: list[tuple[int, int, str]] = []
+    for line in result.stdout.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        add_s, del_s, rel_path = parts
+        if add_s == "-" or del_s == "-":
+            continue
+        if Path(rel_path).name in SKIP_FILENAMES:
+            continue
+        added = int(add_s)
+        deleted = int(del_s)
+        total_added += added
+        total_deleted += deleted
+        files.append((added, deleted, rel_path))
+
+    total = total_added + total_deleted
+    summary = f"+{total_added} / -{total_deleted} ({total} lines across {len(files)} file(s), vs {base_ref})"
+    if total < IDEAL_PR_MAX_LINES:
+        print(f"[PASS] pr size: {summary} — ideal (< {IDEAL_PR_MAX_LINES} lines)")
+        return True, "PASS", f"{summary} — ideal (`< {IDEAL_PR_MAX_LINES}`)"
+
+    print(
+        f"[WARN] pr size: {summary} — exceeds ideal < {IDEAL_PR_MAX_LINES} lines; "
+        "recommend splitting into multiple smaller PRs"
+    )
+    files.sort(key=lambda item: item[0] + item[1], reverse=True)
+    for added, deleted, rel_path in files[:5]:
+        print(f"  - {rel_path}: +{added} / -{deleted} ({added + deleted})")
+    return (
+        True,
+        "WARN",
+        f"{summary} — too large (recommend splitting into smaller PRs `< {IDEAL_PR_MAX_LINES}` lines)",
+    )
+
+
+def format_markdown_report(rows: list[tuple[str, str, str]]) -> str:
+    lines = [
+        "### `pr_ready.py` Checks",
+        "| Check | Status | Details |",
+        "| --- | --- | --- |",
+    ]
+    for label, status, detail in rows:
+        lines.append(f"| {label} | {status} | {detail} |")
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -116,17 +182,46 @@ def main() -> int:
         action="store_true",
         help="run only the hardcoded local path scan",
     )
+    parser.add_argument(
+        "--size-only",
+        action="store_true",
+        help="run only the PR size check against --base",
+    )
+    parser.add_argument(
+        "--base",
+        default=os.environ.get("GITHUB_BASE_REF") and f"origin/{os.environ['GITHUB_BASE_REF']}"
+        or "origin/main",
+        help="base git ref for PR size comparison (default: origin/main)",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="print a ready-to-paste markdown summary table at the end",
+    )
     args = parser.parse_args()
 
     if args.paths_only:
         return 0 if check_hardcoded_paths() else 1
 
+    if args.size_only:
+        _, status, detail = check_pr_size(args.base)
+        if args.markdown:
+            print("\n" + format_markdown_report([("PR size", status, detail)]))
+        return 0
+
     failures = 0
+    rows: list[tuple[str, str, str]] = []
     mode = "CI" if args.ci else "local"
     print(f"Freeborn PR readiness checks ({mode}; read-only; does not push or merge)")
 
     if not check_hardcoded_paths():
         failures += 1
+        rows.append(("hardcoded paths", "FAIL", "Hardcoded local path(s) found"))
+    else:
+        rows.append(("hardcoded paths", "PASS", "Clean"))
+
+    _, size_status, size_detail = check_pr_size(args.base)
+    rows.append(("PR size (`< 1,000` ideal)", size_status, size_detail))
 
     if args.ci:
         print("[SKIP] branch/upstream and clean-worktree checks are local-only")
@@ -142,9 +237,13 @@ def main() -> int:
             if ahead or behind:
                 print("[FAIL] branch and upstream differ; synchronize before requesting review")
                 failures += 1
+                rows.append(("branch/upstream sync", "FAIL", f"behind={behind}, ahead={ahead}"))
+            else:
+                rows.append(("branch/upstream sync", "PASS", f"`{branch}` synced with `{upstream}`"))
         except (RuntimeError, ValueError) as error:
             print(f"[FAIL] branch/upstream status: {error}")
             failures += 1
+            rows.append(("branch/upstream sync", "FAIL", str(error)))
 
         try:
             changes = git_output("status", "--porcelain")
@@ -152,13 +251,17 @@ def main() -> int:
                 print("[FAIL] worktree is not clean (use --allow-dirty to run checks anyway)")
                 print(changes)
                 failures += 1
+                rows.append(("clean worktree", "FAIL", "Uncommitted changes present"))
             elif changes:
                 print("[WARN] worktree has changes; continuing because --allow-dirty was set")
+                rows.append(("clean worktree", "WARN", "Dirty (`--allow-dirty`)"))
             else:
                 print("[PASS] worktree is clean")
+                rows.append(("clean worktree", "PASS", "Clean"))
         except RuntimeError as error:
             print(f"[FAIL] worktree status: {error}")
             failures += 1
+            rows.append(("clean worktree", "FAIL", str(error)))
 
     cargo_mode = [] if args.ci else ["--offline"]
     checks = [
@@ -184,8 +287,13 @@ def main() -> int:
         ),
     ]
     for label, command in checks:
-        if not run_check(label, command):
+        ok = run_check(label, command)
+        rows.append((label, "PASS" if ok else "FAIL", f"`{shlex.join(command)}`"))
+        if not ok:
             failures += 1
+
+    if args.markdown:
+        print("\n" + format_markdown_report(rows))
 
     if failures:
         print(f"\nPR readiness: FAIL ({failures} check(s) need attention)")
