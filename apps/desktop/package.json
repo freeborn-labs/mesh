@@ -1,0 +1,30 @@
+{
+  "name": "@freeborn-labs/mesh-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Freeborn Mesh desktop client (Stage 1 experimental Electron + Svelte 5 UI)",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "vite",
+    "build:renderer": "vite build",
+    "build:electron": "tsc -p tsconfig.electron.json && node -e \"require('fs').writeFileSync('dist-electron/package.json', JSON.stringify({type:'commonjs'},null,2)+'\\n')\"",
+    "build": "npm run build:renderer && npm run build:electron",
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json && tsc -p tsconfig.electron.json --noEmit",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "@freeborn-labs/field": "https://github.com/freeborn-labs/field/releases/download/v0.23.0/freeborn-labs-field-0.23.0.tgz",
+    "@lucide/svelte": "1.96.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5.0.0",
+    "@types/node": "^22.0.0",
+    "electron": "^45.8.3",
+    "svelte": "^5.0.0",
+    "svelte-check": "^4.1.0",
+    "typescript": "^5.7.0",
+    "vite": "^6.0.0"
+  }
+}

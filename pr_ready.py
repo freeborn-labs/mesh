@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import subprocess
 import sys
@@ -11,6 +12,74 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
+
+HARDCODED_PATH_PATTERN = re.compile(
+    r"(?:"
+    r"/Users/[^/\s\"'`]+"
+    r"|/home/[^/\s\"'`]+"
+    r"|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"'`]+"
+    r"|/nix/store/"
+    r"|/private/var/folders/"
+    r")"
+)
+SKIP_PATH_PARTS = frozenset({".git", "target", "node_modules", "dist", "build", "__pycache__"})
+SKIP_FILENAMES = frozenset({"Cargo.lock", "package-lock.json", "pr_ready.py"})
+ALLOW_PATH_MARKER = "pr-ready: allow-path"
+
+
+def iter_repo_files() -> list[Path]:
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip() or "git ls-files failed")
+    files: list[Path] = []
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = Path(raw.decode("utf-8", "surrogateescape"))
+        if rel.name in SKIP_FILENAMES:
+            continue
+        if any(part in SKIP_PATH_PARTS for part in rel.parts):
+            continue
+        full = ROOT / rel
+        if full.is_file():
+            files.append(full)
+    return files
+
+
+def check_hardcoded_paths() -> bool:
+    print("\n[hardcoded paths] scanning repository files", flush=True)
+    findings: list[str] = []
+    for path in iter_repo_files():
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            print(f"[WARN] skipping unreadable file {path.relative_to(ROOT)}: {error}")
+            continue
+        if b"\0" in data[:8192]:
+            continue
+        text = data.decode("utf-8", errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if ALLOW_PATH_MARKER in line:
+                continue
+            match = HARDCODED_PATH_PATTERN.search(line)
+            if match:
+                rel = path.relative_to(ROOT)
+                findings.append(f"  {rel}:{lineno}: {match.group(0)}")
+    if findings:
+        print(f"[FAIL] hardcoded paths ({len(findings)} finding(s)):")
+        for line in findings[:50]:
+            print(line)
+        if len(findings) > 50:
+            print(f"  ... and {len(findings) - 50} more")
+        print(f"Use relative/env-based paths, or annotate intentional examples with '{ALLOW_PATH_MARKER}'.")
+        return False
+    print("[PASS] hardcoded paths")
+    return True
 
 
 def run_check(label: str, command: list[str]) -> bool:
@@ -42,11 +111,22 @@ def main() -> int:
         action="store_true",
         help="run build checks even when the worktree has local changes",
     )
+    parser.add_argument(
+        "--paths-only",
+        action="store_true",
+        help="run only the hardcoded local path scan",
+    )
     args = parser.parse_args()
+
+    if args.paths_only:
+        return 0 if check_hardcoded_paths() else 1
 
     failures = 0
     mode = "CI" if args.ci else "local"
     print(f"Freeborn PR readiness checks ({mode}; read-only; does not push or merge)")
+
+    if not check_hardcoded_paths():
+        failures += 1
 
     if args.ci:
         print("[SKIP] branch/upstream and clean-worktree checks are local-only")

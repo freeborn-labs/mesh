@@ -1,0 +1,10 @@
+Package: dev.freeborn.mesh
+Name: Freeborn Mesh (Planned Stub)
+Version: 0.1.0-planned
+Architecture: iphoneos-arm64
+Description: PLANNED / NOT YET BUILT — Debian control template for jailbroken iOS experiments. Ordinary iOS builds must use NetworkExtension (NEPacketTunnelProvider).
+Maintainer: Freeborn Labs <security@freeborn.dev>
+Author: Freeborn Labs
+Section: Networking
+Depends: firmware (>= 15.0)
+License: AGPL-3.0-or-later

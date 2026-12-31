@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr};
 use thiserror::Error;
 
 pub const VERSION: u8 = 1;
@@ -9,6 +10,46 @@ pub const MAX_DATA_FRAME: usize = 2_048;
 pub const MAX_CONTROL_FRAME: usize = 4_096;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct PeerId(pub [u8; 32]);
+
+#[derive(Debug, Error, Eq, PartialEq)]
+#[error("invalid PeerId: expected 64 lowercase hexadecimal characters")]
+pub struct PeerIdParseError;
+
+impl fmt::Display for PeerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for PeerId {
+    type Err = PeerIdParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let bytes = value.as_bytes();
+        if bytes.len() != 64 {
+            return Err(PeerIdParseError);
+        }
+        let mut out = [0u8; 32];
+        let (chunks, _) = bytes.as_chunks::<2>();
+        for (slot, chunk) in out.iter_mut().zip(chunks) {
+            let hi = lower_hex_value(chunk[0]).ok_or(PeerIdParseError)?;
+            let lo = lower_hex_value(chunk[1]).ok_or(PeerIdParseError)?;
+            *slot = (hi << 4) | lo;
+        }
+        Ok(Self(out))
+    }
+}
+
+fn lower_hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CapabilityScope {
@@ -330,5 +371,25 @@ mod tests {
         let mut garbage = vec![VERSION, MessageType::Keepalive as u8, 0, 0];
         garbage.resize(HEADER_LEN, 0);
         assert!(Frame::decode(&garbage).is_ok());
+    }
+
+    #[test]
+    fn peer_id_display_and_from_str_roundtrip_strictly() {
+        let peer = PeerId([0xab; 32]);
+        let encoded = peer.to_string();
+        assert_eq!(encoded.len(), 64);
+        assert_eq!(encoded, "ab".repeat(32));
+        assert_eq!(PeerId::from_str(&encoded), Ok(peer));
+
+        let upper = encoded.to_ascii_uppercase();
+        assert_eq!(PeerId::from_str(&upper), Err(PeerIdParseError));
+        assert_eq!(PeerId::from_str(""), Err(PeerIdParseError));
+        assert_eq!(PeerId::from_str(&"a".repeat(63)), Err(PeerIdParseError));
+        assert_eq!(PeerId::from_str(&"a".repeat(65)), Err(PeerIdParseError));
+        assert_eq!(PeerId::from_str(&"g".repeat(64)), Err(PeerIdParseError));
+        assert_eq!(
+            PeerId::from_str(&format!(" {} ", "a".repeat(62))),
+            Err(PeerIdParseError)
+        );
     }
 }

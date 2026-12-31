@@ -11,8 +11,23 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use weave_proto::{Frame, MAX_CONTROL_FRAME};
 
+pub mod pem;
 mod session;
 pub use session::PeerSession;
+
+/// Integration seam for protecting underlying transport sockets from VPN routing loops
+/// (for example via Android `VpnService.protect(fd)`).
+#[cfg(unix)]
+pub trait SocketProtector: Send + Sync {
+    fn protect(&self, fd: std::os::unix::io::RawFd) -> std::io::Result<()>;
+}
+
+/// Integration seam for protecting underlying transport sockets from VPN routing loops
+/// (for example via Android `VpnService.protect(fd)`).
+#[cfg(not(unix))]
+pub trait SocketProtector: Send + Sync {
+    fn protect(&self, fd: i32) -> std::io::Result<()>;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportKind {

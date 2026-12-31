@@ -12,13 +12,19 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+chacha20poly1305 = "0.10"
+getrandom = "0.4"
+mesh-ipc.workspace = true
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 rustls.workspace = true
 rustls-pemfile = "2"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11.3"
 tokio.workspace = true
 tracing.workspace = true
 weave-crypto.workspace = true
 weave-proto.workspace = true
 weave-transport.workspace = true
 weave-tun.workspace = true
+zeroize.workspace = true
