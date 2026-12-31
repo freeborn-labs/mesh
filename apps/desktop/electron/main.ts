@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_SOCKET_PATH,
   clearMessages,
@@ -65,6 +66,7 @@ async function ensureDaemonRunning(): Promise<void> {
   await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
   const statePath = path.join(stateDir, 'state.json');
 
+  let exited = false;
   const child = spawn(binary, [], {
     env: {
       ...process.env,
@@ -74,13 +76,21 @@ async function ensureDaemonRunning(): Promise<void> {
     stdio: 'ignore'
   });
   managedDaemon = child;
+  child.on('error', () => {
+    exited = true;
+    if (managedDaemon === child) {
+      managedDaemon = null;
+    }
+  });
   child.on('exit', () => {
+    exited = true;
     if (managedDaemon === child) {
       managedDaemon = null;
     }
   });
 
   for (let i = 0; i < 30; i++) {
+    if (exited) return;
     try {
       const stat = await fs.stat(currentSocketPath);
       if (stat.isSocket()) return;
@@ -255,19 +265,34 @@ function createWindow(): void {
     }
   });
 
+  const packagedIndexPath = path.join(__dirname, '../dist/index.html');
+  const packagedIndexUrl = pathToFileURL(packagedIndexPath).href;
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  let devServerOrigin: string | null = null;
+  if (devServerUrl) {
+    try {
+      devServerOrigin = new URL(devServerUrl).origin;
+    } catch {
+      devServerOrigin = null;
+    }
+  }
+
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    const devServer = process.env.VITE_DEV_SERVER_URL;
-    if (devServer && targetUrl.startsWith(devServer)) return;
-    if (targetUrl.startsWith('file://')) return;
+    try {
+      const parsed = new URL(targetUrl);
+      if (devServerOrigin && parsed.origin === devServerOrigin) return;
+      if (parsed.href === packagedIndexUrl) return;
+    } catch {
+      // invalid URL - block navigation
+    }
     event.preventDefault();
   });
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
   if (devServerUrl) {
     void mainWindow.loadURL(devServerUrl);
   } else {
-    void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    void mainWindow.loadFile(packagedIndexPath);
   }
 
   mainWindow.on('closed', () => {
@@ -304,9 +329,23 @@ if (launcherDecision.mode === 'cli') {
   });
 
   app.on('will-quit', () => {
-    if (managedDaemon && !managedDaemon.killed) {
-      managedDaemon.kill('SIGTERM');
-      managedDaemon = null;
+    const daemon = managedDaemon;
+    managedDaemon = null;
+    if (daemon && daemon.exitCode === null && !daemon.killed) {
+      daemon.kill('SIGTERM');
+      const forceKillTimer = setTimeout(() => {
+        if (daemon.exitCode === null) {
+          try {
+            daemon.kill('SIGKILL');
+          } catch {
+            // process already exited
+          }
+        }
+      }, 2000);
+      forceKillTimer.unref();
+      daemon.once('exit', () => {
+        clearTimeout(forceKillTimer);
+      });
     }
   });
 

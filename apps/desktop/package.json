@@ -16,11 +16,13 @@
   },
   "dependencies": {
     "@freeborn-labs/field": "https://github.com/freeborn-labs/field/releases/download/v0.23.0/freeborn-labs-field-0.23.0.tgz",
-    "@lucide/svelte": "1.96.0"
+    "@lucide/svelte": "1.96.0",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@types/node": "^22.0.0",
+    "@types/qrcode": "^1.5.6",
     "electron": "^45.8.3",
     "svelte": "^5.0.0",
     "svelte-check": "^4.1.0",

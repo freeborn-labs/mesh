@@ -68,24 +68,53 @@ fn open_private_append(path: &Path) -> Result<fs::File> {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .with_context(|| format!("path {} has no parent directory", path.display()))?;
     if fs::symlink_metadata(path).is_ok() {
         check_private_regular_file(path)?;
-    } else if let Some(parent) = path.parent() {
+    } else {
         fs::create_dir_all(parent)?;
     }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .with_context(|| format!("path {} has no file name", path.display()))?;
+    tmp_name.push(format!(".tmp-{}-{timestamp}-{nonce}", std::process::id()));
+    let tmp_path = parent.join(tmp_name);
+
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("failed to create {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    let result = (|| -> Result<()> {
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 fn record_aad(seq: u64) -> Vec<u8> {
@@ -131,6 +160,7 @@ fn read_encrypted_records(path: &Path, key: &[u8; 32]) -> Result<Vec<StoredMessa
         .with_context(|| format!("failed to read encrypted store {}", path.display()))?;
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut pos = 0usize;
+    let mut expected_seq = 1u64;
     let mut out = Vec::new();
     while pos < data.len() {
         if data.len() - pos < 8 + 24 + 4 {
@@ -140,6 +170,11 @@ fn read_encrypted_records(path: &Path, key: &[u8; 32]) -> Result<Vec<StoredMessa
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid record seq"))?;
         let seq = u64::from_be_bytes(seq_bytes);
+        if seq != expected_seq {
+            anyhow::bail!(
+                "encrypted message record sequence mismatch: expected {expected_seq}, got {seq}"
+            );
+        }
         pos += 8;
         let nonce_bytes: [u8; 24] = data[pos..pos + 24]
             .try_into()
@@ -155,7 +190,7 @@ fn read_encrypted_records(path: &Path, key: &[u8; 32]) -> Result<Vec<StoredMessa
         }
         let ciphertext = &data[pos..pos + ct_len];
         pos += ct_len;
-        let aad = record_aad(seq);
+        let aad = record_aad(expected_seq);
         let plaintext = Zeroizing::new(
             cipher
                 .decrypt(
@@ -172,6 +207,9 @@ fn read_encrypted_records(path: &Path, key: &[u8; 32]) -> Result<Vec<StoredMessa
         let msg: StoredMessage = serde_json::from_slice(plaintext.as_slice())
             .context("invalid JSON inside encrypted message record")?;
         out.push(msg);
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("encrypted message record sequence overflow"))?;
     }
     Ok(out)
 }
@@ -245,6 +283,59 @@ impl StoreInner {
         all.sort_by_key(|m| m.id);
         all
     }
+
+    fn purge_expired(&mut self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let mut pruned = false;
+        for queue in self.threads.values_mut() {
+            let before = queue.len();
+            queue.retain(|m| m.expires_at_ms.is_none_or(|exp| exp > now_ms));
+            if queue.len() != before {
+                pruned = true;
+            }
+        }
+        self.threads.retain(|_, q| !q.is_empty());
+        if pruned {
+            let remaining = self.all_messages();
+            match self.mode {
+                MessageStorageMode::Encrypted => {
+                    if let (Some(path), Some(key)) = (self.enc_path(), self.key.as_deref()) {
+                        if remaining.is_empty() {
+                            if let Err(err) = fs::remove_file(&path)
+                                && err.kind() != std::io::ErrorKind::NotFound
+                            {
+                                tracing::warn!(error = %err, path = %path.display(), "failed to remove expired encrypted message store");
+                            }
+                            self.seq = 0;
+                        } else if let Ok(bytes) = rewrite_encrypted_buffer(key, &remaining) {
+                            if let Err(err) = write_private_file(&path, &bytes) {
+                                tracing::warn!(error = %err, path = %path.display(), "failed to rewrite encrypted message store after TTL purge");
+                            }
+                            self.seq = remaining.len() as u64;
+                        }
+                    }
+                }
+                MessageStorageMode::Unencrypted => {
+                    if let Some(path) = self.jsonl_path() {
+                        if remaining.is_empty() {
+                            if let Err(err) = fs::remove_file(&path)
+                                && err.kind() != std::io::ErrorKind::NotFound
+                            {
+                                tracing::warn!(error = %err, path = %path.display(), "failed to remove expired plaintext message store");
+                            }
+                        } else if let Ok(bytes) = rewrite_jsonl_buffer(&remaining)
+                            && let Err(err) = write_private_file(&path, &bytes)
+                        {
+                            tracing::warn!(error = %err, path = %path.display(), "failed to rewrite plaintext message store after TTL purge");
+                        }
+                    }
+                }
+                MessageStorageMode::RamOnly => {}
+            }
+        }
+    }
 }
 
 pub struct MessageStore {
@@ -313,6 +404,7 @@ impl MessageStore {
             guard.seq += 1;
             guard.push_memory(msg);
         }
+        guard.purge_expired();
         self.next_id.store(max_id + 1, Ordering::Relaxed);
         Ok(())
     }
@@ -355,22 +447,64 @@ impl MessageStore {
                 MessageStorageMode::Encrypted => {
                     guard.seq += 1;
                     let seq = guard.seq;
-                    if let (Some(path), Some(key)) = (guard.enc_path(), guard.key.as_deref())
-                        && let Ok(record) = encrypt_record(key, seq, &msg)
-                        && let Ok(mut file) = open_private_append(&path)
-                    {
-                        let _ = file.write_all(&record);
-                        let _ = file.sync_all();
+                    if let (Some(path), Some(key)) = (guard.enc_path(), guard.key.as_deref()) {
+                        match encrypt_record(key, seq, &msg) {
+                            Ok(record) => match open_private_append(&path) {
+                                Ok(mut file) => {
+                                    if let Err(err) =
+                                        file.write_all(&record).and_then(|()| file.sync_all())
+                                    {
+                                        tracing::warn!(
+                                            error = %err,
+                                            path = %path.display(),
+                                            "failed to write/sync encrypted message record"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        path = %path.display(),
+                                        "failed to open encrypted message store for append"
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to encrypt message record");
+                            }
+                        }
                     }
                 }
                 MessageStorageMode::Unencrypted => {
-                    if let Some(path) = guard.jsonl_path()
-                        && let Ok(mut line) = serde_json::to_vec(&msg)
-                        && let Ok(mut file) = open_private_append(&path)
-                    {
-                        line.push(b'\n');
-                        let _ = file.write_all(&line);
-                        let _ = file.sync_all();
+                    if let Some(path) = guard.jsonl_path() {
+                        match serde_json::to_vec(&msg) {
+                            Ok(mut line) => {
+                                line.push(b'\n');
+                                match open_private_append(&path) {
+                                    Ok(mut file) => {
+                                        if let Err(err) =
+                                            file.write_all(&line).and_then(|()| file.sync_all())
+                                        {
+                                            tracing::warn!(
+                                                error = %err,
+                                                path = %path.display(),
+                                                "failed to write/sync plaintext message record"
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            path = %path.display(),
+                                            "failed to open plaintext message store for append"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to serialize message record");
+                            }
+                        }
                     }
                 }
                 MessageStorageMode::RamOnly => {}
@@ -384,44 +518,7 @@ impl MessageStore {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let mut pruned = false;
-        for queue in guard.threads.values_mut() {
-            let before = queue.len();
-            queue.retain(|m| m.expires_at_ms.is_none_or(|exp| exp > now_ms));
-            if queue.len() != before {
-                pruned = true;
-            }
-        }
-        guard.threads.retain(|_, q| !q.is_empty());
-        if pruned {
-            let remaining = guard.all_messages();
-            match guard.mode {
-                MessageStorageMode::Encrypted => {
-                    if let (Some(path), Some(key)) = (guard.enc_path(), guard.key.as_deref()) {
-                        if remaining.is_empty() {
-                            let _ = fs::remove_file(path);
-                            guard.seq = 0;
-                        } else if let Ok(bytes) = rewrite_encrypted_buffer(key, &remaining) {
-                            let _ = write_private_file(&path, &bytes);
-                            guard.seq = remaining.len() as u64;
-                        }
-                    }
-                }
-                MessageStorageMode::Unencrypted => {
-                    if let Some(path) = guard.jsonl_path() {
-                        if remaining.is_empty() {
-                            let _ = fs::remove_file(path);
-                        } else if let Ok(bytes) = rewrite_jsonl_buffer(&remaining) {
-                            let _ = write_private_file(&path, &bytes);
-                        }
-                    }
-                }
-                MessageStorageMode::RamOnly => {}
-            }
-        }
+        guard.purge_expired();
         match peer_id {
             Some(peer) => guard
                 .threads
@@ -665,6 +762,75 @@ mod tests {
         }
         assert!(store.list(Some("peer_ttl")).is_empty());
         assert!(!dir.join(ENC_FILENAME).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_messages_are_purged_on_init() {
+        let dir = temp_dir("ttl-init");
+        let key = derive_storage_key(&[11u8; 32]);
+        let expired = StoredMessage {
+            id: 1,
+            peer_id: "peer_old".into(),
+            direction: "out".into(),
+            text: "stale".into(),
+            timestamp_ms: 1,
+            transport: "direct".into(),
+            expires_at_ms: Some(1),
+        };
+        let bytes = rewrite_encrypted_buffer(&key, &[expired]).unwrap();
+        let enc_path = dir.join(ENC_FILENAME);
+        write_private_file(&enc_path, &bytes).unwrap();
+
+        let store = MessageStore::new_ram_only();
+        store.init(&dir, key).unwrap();
+        assert!(!enc_path.exists());
+        assert!(store.list(None).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_store_rejects_reordered_duplicated_and_deleted_records() {
+        let dir = temp_dir("seq-aad");
+        let key = derive_storage_key(&[13u8; 32]);
+        let msg1 = StoredMessage {
+            id: 1,
+            peer_id: "peer_a".into(),
+            direction: "out".into(),
+            text: "first".into(),
+            timestamp_ms: 10,
+            transport: "direct".into(),
+            expires_at_ms: None,
+        };
+        let msg2 = StoredMessage {
+            id: 2,
+            peer_id: "peer_a".into(),
+            direction: "out".into(),
+            text: "second".into(),
+            timestamp_ms: 20,
+            transport: "direct".into(),
+            expires_at_ms: None,
+        };
+        let rec1 = encrypt_record(&key, 1, &msg1).unwrap();
+        let rec2 = encrypt_record(&key, 2, &msg2).unwrap();
+        let enc_path = dir.join(ENC_FILENAME);
+
+        // Baseline: valid sequence 1, 2 succeeds.
+        write_private_file(&enc_path, &[rec1.clone(), rec2.clone()].concat()).unwrap();
+        assert_eq!(read_encrypted_records(&enc_path, &key).unwrap().len(), 2);
+
+        // Reordered: 2, 1 rejected.
+        write_private_file(&enc_path, &[rec2.clone(), rec1.clone()].concat()).unwrap();
+        assert!(read_encrypted_records(&enc_path, &key).is_err());
+
+        // Duplicated: 1, 1 rejected.
+        write_private_file(&enc_path, &[rec1.clone(), rec1].concat()).unwrap();
+        assert!(read_encrypted_records(&enc_path, &key).is_err());
+
+        // Deleted first record: 2 alone rejected.
+        write_private_file(&enc_path, &rec2).unwrap();
+        assert!(read_encrypted_records(&enc_path, &key).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

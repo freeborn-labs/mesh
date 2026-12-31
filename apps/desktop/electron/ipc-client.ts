@@ -46,8 +46,13 @@ export function validateSocketPath(value: unknown): { ok: true; value: string } 
   if (/[\0\r\n]/.test(trimmed)) {
     return { ok: false, error: 'Socket path contains invalid control characters.' };
   }
-  if (Buffer.byteLength(trimmed, 'utf8') > 255) {
-    return { ok: false, error: 'Socket path is too long.' };
+  const maxSocketBytes =
+    process.platform === 'darwin' ? 104 : process.platform === 'linux' ? 108 : 104;
+  if (Buffer.byteLength(trimmed, 'utf8') > maxSocketBytes) {
+    return {
+      ok: false,
+      error: `Socket path exceeds platform maximum length of ${maxSocketBytes} bytes.`
+    };
   }
   return { ok: true, value: trimmed };
 }
@@ -478,7 +483,14 @@ export async function listMessages(
   socketPath: string,
   peerId?: string
 ): Promise<IpcResult<StoredMessage[]>> {
-  const value = peerId && peerId.trim() ? peerId.trim().toLowerCase() : null;
+  let value: string | null = null;
+  if (peerId !== undefined && peerId.trim() !== '') {
+    const normalized = normalizePeerId(peerId);
+    if (!normalized) {
+      return { ok: false, error: 'PeerId must be exactly 64 hexadecimal characters.' };
+    }
+    value = normalized;
+  }
   const res = await sendRawRequest(socketPath, { command: 'messages.list', value });
   if (!res.ok) {
     return { ok: false, error: res.error, daemonOffline: res.daemonOffline };
@@ -496,7 +508,14 @@ export async function clearMessages(
   socketPath: string,
   peerId?: string
 ): Promise<IpcResult<string>> {
-  const value = peerId && peerId.trim() ? peerId.trim().toLowerCase() : null;
+  let value: string | null = null;
+  if (peerId !== undefined && peerId.trim() !== '') {
+    const normalized = normalizePeerId(peerId);
+    if (!normalized) {
+      return { ok: false, error: 'PeerId must be exactly 64 hexadecimal characters.' };
+    }
+    value = normalized;
+  }
   return sendRawRequest(socketPath, { command: 'messages.clear', value });
 }
 
@@ -523,12 +542,18 @@ export async function setStorageMode(
   if (mode !== 'encrypted' && mode !== 'ram_only' && mode !== 'unencrypted') {
     return { ok: false, error: 'Invalid storage mode.' };
   }
+  if (typeof migrate !== 'boolean') {
+    return { ok: false, error: 'migrate must be an explicit boolean.' };
+  }
+  if (typeof wipeDisk !== 'boolean') {
+    return { ok: false, error: 'wipeDisk must be an explicit boolean.' };
+  }
   const res = await sendRawRequest(socketPath, {
     command: 'storage.set_mode',
     value: JSON.stringify({
       mode: mode as MessageStorageMode,
-      migrate: Boolean(migrate),
-      wipe_disk: wipeDisk !== false
+      migrate,
+      wipe_disk: wipeDisk
     })
   });
   if (!res.ok) {

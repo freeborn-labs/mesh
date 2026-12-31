@@ -418,8 +418,13 @@ async fn dispatch_with_network(
         return dispatch_send(request.value.as_deref(), state, network).await;
     }
     let mut state = state.lock().await;
-    if state.operator_managed && matches!(request.command.as_str(), "pair" | "unpair" | "relay") {
-        return error("operator policy controls pairing and relay mode");
+    if state.operator_managed
+        && matches!(
+            request.command.as_str(),
+            "pair" | "unpair" | "relay" | "discover" | "messages.clear" | "storage.set_mode"
+        )
+    {
+        return error("operator policy controls pairing, relay, discovery, and message storage");
     }
     match request.command.as_str() {
         "status" if request.value.is_none() => {
@@ -652,6 +657,9 @@ async fn dispatch_with_network(
                 *state = updated;
                 if let (Some(network), Some(routes)) = (network.as_ref(), next_auto_routes) {
                     *network.tun_peer_routes.write().await = routes;
+                }
+                if let Some(network) = network.as_ref() {
+                    retain_workers(network, &state.paired_peers).await;
                 }
                 Response {
                     ok: true,
@@ -1145,6 +1153,10 @@ async fn run_relay_session(session: PeerSession, context: RelaySessionContext) {
         tun_peer_address,
     } = context;
     let Some((key_exchange, evidence)) = session_key_exchange(&session) else {
+        tracing::warn!(
+            peer = %peer_text,
+            "relay session did not establish the required hybrid group"
+        );
         return;
     };
     *last_session.lock().await = Some(SessionStatus {
@@ -1182,8 +1194,28 @@ async fn run_relay_session(session: PeerSession, context: RelaySessionContext) {
             command = command_receiver.recv() => match command {
                 Some(SessionCommand::Text { message, response }) => {
                     sequence = sequence.wrapping_add(1);
-                    let result = run_relay_text_send(&session, &mut incoming, tun.as_ref(), (tun_peer_address,tun_local_address), sequence, &message).await;
-                    let _ = response.send(result);
+                    match run_relay_text_send(
+                        &session,
+                        &mut incoming,
+                        tun.as_ref(),
+                        (tun_peer_address, tun_local_address),
+                        sequence,
+                        &message,
+                    )
+                    .await
+                    {
+                        Ok(result) => {
+                            let _ = response.send(Ok(result));
+                        }
+                        Err(RelayTextError::InvalidTunPacket) => {
+                            let _ = response.send(Err("invalid peer TUN route".into()));
+                            tracing::warn!(peer = %peer_text, "peer TUN packet addresses do not match its configured route");
+                            break;
+                        }
+                        Err(RelayTextError::Message(err)) => {
+                            let _ = response.send(Err(err));
+                        }
+                    }
                 }
                 Some(SessionCommand::Packet(packet)) => {
                     if let Err(error) = session.send_packet(&packet).await {
@@ -1255,6 +1287,11 @@ async fn handle_relay_message(session: &PeerSession, peer_id: &str, payload: &[u
     }
 }
 
+enum RelayTextError {
+    Message(String),
+    InvalidTunPacket,
+}
+
 async fn run_relay_text_send(
     session: &PeerSession,
     incoming: &mut mpsc::Receiver<std::result::Result<Vec<u8>, String>>,
@@ -1262,28 +1299,39 @@ async fn run_relay_text_send(
     route: (Option<IpAddr>, Option<IpAddr>),
     id: u64,
     message: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, RelayTextError> {
     session
         .send(&encode_relay_request(id, message))
         .await
-        .map_err(|error| format!("encrypted relay send failed: {error}"))?;
+        .map_err(|error| {
+            RelayTextError::Message(format!("encrypted relay send failed: {error}"))
+        })?;
     loop {
         let payload = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
             .await
-            .map_err(|_| "relay acknowledgement timed out; no direct fallback occurred".to_owned())?
-            .ok_or_else(|| "relay session closed; no direct fallback occurred".to_owned())?
+            .map_err(|_| {
+                RelayTextError::Message(
+                    "relay acknowledgement timed out; no direct fallback occurred".to_owned(),
+                )
+            })?
+            .ok_or_else(|| {
+                RelayTextError::Message(
+                    "relay session closed; no direct fallback occurred".to_owned(),
+                )
+            })?
             .map_err(|error| {
-                format!("relay session failed: {error}; no direct fallback occurred")
+                RelayTextError::Message(format!(
+                    "relay session failed: {error}; no direct fallback occurred"
+                ))
             })?;
         if tun.is_some() && looks_like_ip_packet(&payload) {
             if !is_peer_tun_packet(&payload, route.0, route.1) {
-                return Err("invalid peer TUN route".into());
+                return Err(RelayTextError::InvalidTunPacket);
             }
             if let Some(device) = tun {
-                device
-                    .send(&payload)
-                    .await
-                    .map_err(|error| format!("could not inject peer TUN packet: {error}"))?;
+                device.send(&payload).await.map_err(|error| {
+                    RelayTextError::Message(format!("could not inject peer TUN packet: {error}"))
+                })?;
             }
             continue;
         }
@@ -1295,12 +1343,15 @@ async fn run_relay_text_send(
                 );
             }
             Some(RelayTextPacket::Request { id, message }) if !message.is_empty() => {
-                session
-                    .send(&encode_relay_ack(id))
-                    .await
-                    .map_err(|error| format!("could not answer relay peer request: {error}"))?;
+                session.send(&encode_relay_ack(id)).await.map_err(|error| {
+                    RelayTextError::Message(format!("could not answer relay peer request: {error}"))
+                })?;
             }
-            _ => return Err("relay peer returned an invalid application message".into()),
+            _ => {
+                return Err(RelayTextError::Message(
+                    "relay peer returned an invalid application message".into(),
+                ));
+            }
         }
     }
 }
@@ -1451,6 +1502,10 @@ async fn handle_incoming_link(
         return;
     }
     let Some((key_exchange, evidence)) = session_key_exchange(&session) else {
+        tracing::warn!(
+            peer = %peer_id_text,
+            "direct peer session did not establish the required hybrid group"
+        );
         return;
     };
     let _active_session = ActiveSession::begin(&network.active_sessions);
@@ -2196,7 +2251,7 @@ async fn serve(policy: Option<&Path>, initial: bool) -> Result<()> {
     let cert_version = || {
         certificate
             .as_ref()
-            .and_then(|path| fs::metadata(path).ok())
+            .and_then(|path| fs::symlink_metadata(path).ok())
             .map(|m| {
                 use std::os::unix::fs::MetadataExt;
                 (m.ino(), m.modified().ok())
@@ -2690,12 +2745,21 @@ mod tests {
             assert_eq!(loaded.paired_peers, state.paired_peers);
             if let Some(old) = previous {
                 let locked = Mutex::new(loaded);
-                for (command, value) in [("pair", old), ("relay", "off".into())] {
+                for (command, value) in [
+                    ("pair", Some(old)),
+                    ("relay", Some("off".into())),
+                    ("discover", Some("on".into())),
+                    ("messages.clear", None),
+                    (
+                        "storage.set_mode",
+                        Some(r#"{"mode":"ram_only","migrate":false,"wipe_disk":true}"#.into()),
+                    ),
+                ] {
                     assert!(
                         !dispatch(
                             Request {
                                 command: command.into(),
-                                value: Some(value)
+                                value,
                             },
                             &locked,
                             &path

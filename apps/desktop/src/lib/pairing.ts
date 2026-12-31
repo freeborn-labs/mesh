@@ -1,3 +1,5 @@
+import QRCode from 'qrcode';
+
 /**
  * Smart multi-format pairing parser & Bech32m (fb1...) Peer ID codec.
  * Note: PAKE code generation/parsing is strictly UI format handling;
@@ -71,7 +73,13 @@ export function encodeBech32mPeerId(hex: string): string | null {
 }
 
 export function decodeBech32mPeerId(input: string): { ok: true; hex: string } | { ok: false; error: string } {
-  const clean = input.trim().toLowerCase();
+  const trimmed = input.trim();
+  const hasLower = /[a-z]/.test(trimmed);
+  const hasUpper = /[A-Z]/.test(trimmed);
+  if (hasLower && hasUpper) {
+    return { ok: false, error: 'Mixed-case Peer ID is not allowed.' };
+  }
+  const clean = trimmed.toLowerCase();
   const sep = clean.lastIndexOf('1');
   if (sep < 1 || sep + 7 > clean.length) {
     return { ok: false, error: 'Malformed fb1 Peer ID.' };
@@ -131,8 +139,13 @@ export function parsePairingInput(raw: string): PairingInputResult {
       if (url.hostname.toLowerCase() !== 'pair') {
         return { kind: 'invalid', valid: false, badge: null, error: 'Invite link must use freeborn://pair/<id>.' };
       }
-      const idPart = decodeURIComponent(url.pathname.replace(/^\/+/, '').split('/')[0] ?? '').trim();
-      const alias = url.searchParams.get('name')?.trim() || null;
+      const segments = url.pathname.replace(/^\/+/, '').split('/');
+      if (segments.length !== 1 || !segments[0]) {
+        return { kind: 'invalid', valid: false, badge: null, error: 'Invite link must use freeborn://pair/<id>.' };
+      }
+      const idPart = decodeURIComponent(segments[0]).trim();
+      const rawAlias = url.searchParams.get('name')?.trim() || null;
+      const alias = rawAlias ? rawAlias.slice(0, 64) : null;
       if (idPart.toLowerCase().startsWith('fb1')) {
         const decoded = decodeBech32mPeerId(idPart);
         if (!decoded.ok) {
@@ -196,14 +209,11 @@ const PAKE_ADJECTIVES = ['amber', 'birch', 'cedar', 'crisp', 'frost', 'linen', '
 const PAKE_NOUNS = ['brook', 'fjord', 'heron', 'larch', 'lynx', 'pine', 'ridge', 'stone'];
 
 export function generatePakeCode(): string {
-  const buf = new Uint8Array(3);
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    crypto.getRandomValues(buf);
-  } else {
-    buf[0] = 7;
-    buf[1] = 2;
-    buf[2] = 4;
+  if (typeof crypto === 'undefined' || !crypto.getRandomValues) {
+    throw new Error('Secure random generator (crypto.getRandomValues) is unavailable.');
   }
+  const buf = new Uint8Array(3);
+  crypto.getRandomValues(buf);
   const num = (buf[0] % 9) + 1;
   const adj = PAKE_ADJECTIVES[buf[1] % PAKE_ADJECTIVES.length];
   const noun = PAKE_NOUNS[buf[2] % PAKE_NOUNS.length];
@@ -219,47 +229,13 @@ export function buildInviteUri(peerId: string, name: string): string {
 }
 
 /**
- * Deterministic 21x21 high-contrast visual matrix with standard finder patterns
- * for offline preview rendering inside the Share modal (zero external requests).
+ * Genuine ISO/IEC 18004 QR code matrix rendered offline via `qrcode`.
  */
 export function buildQrMatrix(text: string): boolean[][] {
-  const size = 21;
-  const grid: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
-
-  const drawFinder = (r0: number, c0: number) => {
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 7; c++) {
-        const edge = r === 0 || r === 6 || c === 0 || c === 6;
-        const inner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        grid[r0 + r][c0 + c] = edge || inner;
-      }
-    }
-  };
-
-  drawFinder(0, 0);
-  drawFinder(0, size - 7);
-  drawFinder(size - 7, 0);
-
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      const inTopLeft = r < 8 && c < 8;
-      const inTopRight = r < 8 && c >= size - 8;
-      const inBottomLeft = r >= size - 8 && c < 8;
-      if (inTopLeft || inTopRight || inBottomLeft) continue;
-      if (r === 6 || c === 6) {
-        grid[r][c] = (r + c) % 2 === 0;
-        continue;
-      }
-      hash ^= (r * 31 + c * 17) & 0xff;
-      hash = Math.imul(hash, 16777619);
-      grid[r][c] = (hash >>> 0) % 2 === 0;
-    }
-  }
+  const { modules } = QRCode.create(text, { errorCorrectionLevel: 'M' });
+  const size = modules.size;
+  const grid: boolean[][] = Array.from({ length: size }, (_, r) =>
+    Array.from({ length: size }, (_, c) => Boolean(modules.get(r, c)))
+  );
   return grid;
 }

@@ -27,6 +27,7 @@
     status: StatusReport | null;
     daemonOffline: boolean;
     initialPeerId?: string | null;
+    onPrefillConsumed?: () => void;
     storageMode: MessageStorageMode;
     messages: StoredMessage[];
     onRefreshMessages: () => Promise<void>;
@@ -39,6 +40,7 @@
     status,
     daemonOffline,
     initialPeerId = null,
+    onPrefillConsumed,
     storageMode,
     messages,
     onRefreshMessages,
@@ -105,6 +107,7 @@
   let showPastePem = $state(false);
   let sending = $state(false);
   let formError = $state<string | null>(null);
+  let confirmClear = $state(false);
   let ttlSecs = $state<number>(0);
   let nowTick = $state(Date.now());
   let feedEl = $state<HTMLDivElement>();
@@ -232,6 +235,8 @@
     if (initialPeerId) {
       adhocMode = false;
       selectedPeer = initialPeerId;
+      confirmClear = false;
+      onPrefillConsumed?.();
     } else if (!adhocMode && !selectedPeer && pairedPeers.length > 0) {
       selectedPeer = pairedPeers[0];
     }
@@ -352,6 +357,7 @@
     adhocMode = false;
     selectedPeer = peerId;
     editingName = false;
+    confirmClear = false;
     formError = null;
   }
 
@@ -359,6 +365,7 @@
     adhocMode = true;
     showOverrides = false;
     editingName = false;
+    confirmClear = false;
     formError = null;
   }
 
@@ -385,6 +392,7 @@
   }
 
   async function handleClearThread() {
+    confirmClear = false;
     if (!window.mesh || !activePeerId) return;
     const res = await window.mesh.clearMessages(activePeerId);
     if (res.ok) {
@@ -618,15 +626,33 @@
           </select>
         </div>
         {#if activePeerId && activeMessages.length > 0}
-          <button
-            type="button"
-            class="ui-btn ui-btn-ghost ui-btn-sm"
-            title="Clear thread messages"
-            onclick={handleClearThread}
-          >
-            <Trash2 size={13} aria-hidden="true" />
-            Clear
-          </button>
+          {#if confirmClear}
+            <button
+              type="button"
+              class="ui-btn ui-btn-secondary ui-btn-sm danger-btn"
+              onclick={handleClearThread}
+            >
+              Confirm
+            </button>
+            <button
+              type="button"
+              class="ui-btn ui-btn-ghost ui-btn-sm icon-only-btn"
+              aria-label="Cancel clear"
+              onclick={() => (confirmClear = false)}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="ui-btn ui-btn-ghost ui-btn-sm"
+              title="Clear thread messages"
+              onclick={() => (confirmClear = true)}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+              Clear
+            </button>
+          {/if}
         {/if}
         <div class="overrides-anchor" bind:this={overridesWrapEl}>
           <button
@@ -1489,5 +1515,15 @@
   .send-btn {
     min-height: 38px;
     flex: none;
+  }
+
+  .danger-btn {
+    color: #fa7667;
+    border-color: rgba(250, 118, 103, 0.35);
+  }
+
+  .icon-only-btn {
+    padding: 0 8px;
+    min-width: 30px;
   }
 </style>

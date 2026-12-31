@@ -143,6 +143,12 @@
     pakeCode = generatePakeCode();
     pakeSeconds = 180;
     showRawHex = false;
+    const handleKeydown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        shareOpen = false;
+      }
+    };
+    window.addEventListener('keydown', handleKeydown);
     const timer = setInterval(() => {
       if (pakeSeconds <= 1) {
         pakeCode = generatePakeCode();
@@ -151,7 +157,10 @@
         pakeSeconds -= 1;
       }
     }, 1000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('keydown', handleKeydown);
+    };
   });
 
   const parsed = $derived(parsePairingInput(rawInput));
@@ -604,14 +613,15 @@
           <button
             type="button"
             class="ui-btn ui-btn-secondary ui-btn-sm"
+            style="padding:0; width:30px; min-width:30px;"
+            title={copiedShare === 'pake' ? 'Copied' : 'Copy PAKE code'}
+            aria-label={copiedShare === 'pake' ? 'Copied' : 'Copy PAKE code'}
             onclick={() => handleCopyShare('pake', pakeCode, 'PAKE code')}
           >
             {#if copiedShare === 'pake'}
-              <Check size={12} aria-hidden="true" />
-              Copied
+              <Check size={13} aria-hidden="true" />
             {:else}
-              <Copy size={12} aria-hidden="true" />
-              Copy
+              <Copy size={13} aria-hidden="true" />
             {/if}
           </button>
         </div>
@@ -622,11 +632,12 @@
         <div class="share-qr-row">
           <svg
             class="qr-svg"
-            viewBox="0 0 21 21"
+            viewBox={`0 0 ${qrMatrix.length} ${qrMatrix.length}`}
+            shape-rendering="crispEdges"
             role="img"
             aria-label="Invite QR code"
           >
-            <rect width="21" height="21" fill="#ffffff" />
+            <rect width={qrMatrix.length} height={qrMatrix.length} fill="#ffffff" />
             {#each qrMatrix as row, r}
               {#each row as cell, c}
                 {#if cell}

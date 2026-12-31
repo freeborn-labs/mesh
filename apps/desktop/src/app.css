@@ -595,7 +595,7 @@ body {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  padding: 16px 20px;
+  padding: 16px 28px 20px;
 }
 
 .page-container.locked {

@@ -203,10 +203,12 @@
         <button
           type="button"
           class="ui-btn ui-btn-secondary ui-btn-sm"
+          style="padding:0; width:30px; min-width:30px;"
+          title="Copy Local Peer ID"
+          aria-label="Copy Local Peer ID"
           onclick={() => onCopy(status.peer_id!, 'Local Peer ID')}
         >
-          <Copy size={12} aria-hidden="true" />
-          Copy
+          <Copy size={13} aria-hidden="true" />
         </button>
       {:else}
         <span class="hero-foot-spacer"></span>
@@ -306,10 +308,12 @@
         <button
           type="button"
           class="ui-btn ui-btn-secondary ui-btn-sm"
+          style="padding:0; width:30px; min-width:30px;"
+          title="Copy daemon log"
+          aria-label="Copy daemon log"
           onclick={() => onCopy(status.raw_status!, 'Daemon log')}
         >
-          <Copy size={12} aria-hidden="true" />
-          Copy
+          <Copy size={13} aria-hidden="true" />
         </button>
       </div>
       <pre class="log-pre mono">{status.raw_status}</pre>

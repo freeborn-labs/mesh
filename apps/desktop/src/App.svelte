@@ -115,6 +115,8 @@
   let autoPoll = $state(loadBool('freeborn-mesh-auto-poll', true));
   let toasts = $state<ToastItem[]>([]);
   let nextToastId = 1;
+  let statusInFlight = false;
+  let messagesInFlight = false;
 
   const peerBadgeCount = $derived(
     status?.paired_peers ? status.paired_peers.length : (status?.paired_peer_count ?? null)
@@ -149,16 +151,21 @@
   }
 
   async function refreshMessages() {
-    if (!window.mesh) return;
-    const [msgRes, modeRes] = await Promise.all([
-      window.mesh.listMessages(),
-      window.mesh.getStorageMode()
-    ]);
-    if (msgRes.ok && msgRes.data) {
-      messages = msgRes.data;
-    }
-    if (modeRes.ok && modeRes.data) {
-      storageStatus = modeRes.data;
+    if (!window.mesh || messagesInFlight) return;
+    messagesInFlight = true;
+    try {
+      const [msgRes, modeRes] = await Promise.all([
+        window.mesh.listMessages(),
+        window.mesh.getStorageMode()
+      ]);
+      if (msgRes.ok && msgRes.data) {
+        messages = msgRes.data;
+      }
+      if (modeRes.ok && modeRes.data) {
+        storageStatus = modeRes.data;
+      }
+    } finally {
+      messagesInFlight = false;
     }
   }
 
@@ -235,7 +242,9 @@
       error = 'Preload IPC bridge (window.mesh) is not available. Run inside Electron.';
       return;
     }
+    if (statusInFlight) return;
 
+    statusInFlight = true;
     loading = true;
     try {
       const res = await window.mesh.getStatus();
@@ -256,6 +265,7 @@
       daemonOffline = true;
     } finally {
       loading = false;
+      statusInFlight = false;
     }
   }
 
@@ -441,6 +451,7 @@
               {status}
               {daemonOffline}
               initialPeerId={prefillPeerId}
+              onPrefillConsumed={() => (prefillPeerId = null)}
               storageMode={storageStatus.mode}
               {messages}
               onRefreshMessages={refreshMessages}
