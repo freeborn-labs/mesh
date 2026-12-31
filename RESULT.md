@@ -139,6 +139,6 @@ The second updated run also received an acknowledgement after eight seconds with
 | Production certificates and public networks | Current proofs use temporary certificates and private OrbStack networks. They do not establish public-network reachability or production certificate lifecycle. | Production certificate issuance, deployment/network access, and external integration tests. |
 | Quinn negotiated-group accessor | Current code reads the negotiated group through Quinn 0.11.12's `__rustls-post-quantum-test` accessor and tests the hybrid result. | Recheck API availability and both-end handshake evidence on every Quinn upgrade. |
 
-The fresh Linux relay/TUN rerun for `9129198` is pending. The previous OrbStack evidence above must not be presented as a rerun of that revision until the rebuilt binaries and harness complete successfully.
+The separate OrbStack run reports these fresh negative checks against `9129198`: relay mode refused direct fallback when the relay was absent while the peer listener remained reachable, and startup rejected an empty trust file. These results establish fail-closed behavior for those cases only. The valid-but-untrusted certificate case has not been separately confirmed here. The full fresh Linux relay/TUN rerun remains pending; earlier OrbStack evidence above is not a rerun of `9129198`.
 
 The initial iroh-based hybrid handshake note was superseded by this custom rustls/Noise implementation. The feature branch and review PR contain the implementation; no deployment was performed.
