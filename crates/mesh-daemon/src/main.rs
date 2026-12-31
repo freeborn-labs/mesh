@@ -56,6 +56,31 @@ struct SessionStatus {
     key_exchange_evidence: String,
 }
 
+fn format_transport_session(
+    active_sessions: usize,
+    last_session: Option<&SessionStatus>,
+) -> String {
+    match (active_sessions, last_session) {
+        (0, Some(session)) => format!(
+            "inactive; last_authenticated_session=authenticated peer={} transport={} route={} kex={} evidence={}",
+            session.peer_id,
+            session.transport,
+            session.route,
+            session.key_exchange,
+            session.key_exchange_evidence
+        ),
+        (_, Some(session)) => format!(
+            "authenticated peer={} transport={} route={} kex={} evidence={}",
+            session.peer_id,
+            session.transport,
+            session.route,
+            session.key_exchange,
+            session.key_exchange_evidence
+        ),
+        (_, None) => "not_started".into(),
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SavedState {
@@ -207,6 +232,9 @@ async fn dispatch_with_network(
                 Some(network) => network.last_session.lock().await.clone(),
                 None => state.last_session.clone(),
             };
+            let active_sessions = network
+                .as_ref()
+                .map_or(0, |network| network.active_sessions.load(Ordering::Relaxed));
             Response {
                 ok: true,
                 message: format!(
@@ -240,20 +268,8 @@ async fn dispatch_with_network(
                             )
                         }
                     ),
-                    network
-                        .as_ref()
-                        .map_or(0, |network| network.active_sessions.load(Ordering::Relaxed)),
-                    last_session.as_ref().map_or_else(
-                        || "not_started".into(),
-                        |session| format!(
-                            "authenticated peer={} transport={} route={} kex={} evidence={}",
-                            session.peer_id,
-                            session.transport,
-                            session.route,
-                            session.key_exchange,
-                            session.key_exchange_evidence
-                        )
-                    )
+                    active_sessions,
+                    format_transport_session(active_sessions, last_session.as_ref())
                 ),
             }
         }
@@ -1896,6 +1912,27 @@ mod tests {
                     .map_or(0, |duration| duration.as_nanos())
             ))
             .join("state.json")
+    }
+
+    #[test]
+    fn inactive_transport_status_marks_last_session_as_historical() {
+        let session = SessionStatus {
+            peer_id: "peer-id".into(),
+            transport: "quic".into(),
+            route: "relay".into(),
+            key_exchange: "X25519MLKEM768".into(),
+            key_exchange_evidence: "observed".into(),
+        };
+
+        assert_eq!(
+            format_transport_session(0, Some(&session)),
+            "inactive; last_authenticated_session=authenticated peer=peer-id transport=quic route=relay kex=X25519MLKEM768 evidence=observed"
+        );
+        assert_eq!(
+            format_transport_session(1, Some(&session)),
+            "authenticated peer=peer-id transport=quic route=relay kex=X25519MLKEM768 evidence=observed"
+        );
+        assert_eq!(format_transport_session(0, None), "not_started");
     }
 
     #[test]
