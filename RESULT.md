@@ -127,4 +127,18 @@ The second updated run also received an acknowledgement after eight seconds with
 - No background QUIC upgrade, production relay enrollment, GUI integration, or deployment has been demonstrated.
 - The proof uses temporary self-signed certificates and a private container network; certificate issuance, device enrollment, and operation across public networks remain out of scope.
 
+## Open-item closure map
+
+| Item | Impact and current evidence | Closure dependency |
+| --- | --- | --- |
+| Managed relay enrollment and credential lifecycle | Managed enrollment, issuance, persistence, and revocation are not implemented. Current self-hosted relay is operator-configured and does not contact Freeborn services. | Product and service design, service credentials and production security review. Keep separate from self-hosting. |
+| Coordinated policy distribution | Local policy replacement and active-session revocation are tested; cross-device distribution is absent. | A trusted account/control plane and a defined device authorization and recovery model. |
+| End-to-end datagrams | Peer traffic uses ordered reliable streams because Noise transport counters are ordered. Unit tests cover replay, reordering, and prior-session ciphertext rejection on this stream path. | Versioned wire negotiation, reviewed packet security/replay handling, relay forwarding and MTU rules, then loss/reorder live tests. Do not switch to Quinn hop datagrams as a substitute. |
+| Background direct QUIC upgrade and performance tuning | Direct and relay transports work in isolated Linux proofs; background upgrade and comparative performance are not demonstrated. | Transport policy and migration design, followed by measured tests under loss and path changes. |
+| GUI integration | The core and CLI are implemented in the workspace; no current GUI integration proof is recorded. | Separate application integration work and platform-specific testing. |
+| Production certificates and public networks | Current proofs use temporary certificates and private OrbStack networks. They do not establish public-network reachability or production certificate lifecycle. | Production certificate issuance, deployment/network access, and external integration tests. |
+| Quinn negotiated-group accessor | Current code reads the negotiated group through Quinn 0.11.12's `__rustls-post-quantum-test` accessor and tests the hybrid result. | Recheck API availability and both-end handshake evidence on every Quinn upgrade. |
+
+The fresh Linux relay/TUN rerun for `9129198` is pending. The previous OrbStack evidence above must not be presented as a rerun of that revision until the rebuilt binaries and harness complete successfully.
+
 The initial iroh-based hybrid handshake note was superseded by this custom rustls/Noise implementation. The feature branch and review PR contain the implementation; no deployment was performed.
