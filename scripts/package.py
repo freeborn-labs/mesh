@@ -283,8 +283,15 @@ def _package_android_root_zip(
     if not template_dir.is_dir():
         raise FileNotFoundError(f"[android-root-zip] missing template dir: {template_dir}")
 
+    parts = version.split("-", 1)[0].split(".")
+    try:
+        major, minor, patch = (int(parts[i]) if i < len(parts) else 0 for i in range(3))
+        version_code = str(major * 10000 + minor * 100 + patch)
+    except ValueError:
+        version_code = "1"
     replacements = {
         "VERSION": version,
+        "VERSION_CODE": version_code,
         "ARCH": arch,
         "APP_NAME": str(app.get("name", "Freeborn Mesh")),
         "APP_ID": str(app.get("id", "dev.freeborn.mesh")),
@@ -369,6 +376,8 @@ def _package_ios_deb(
                 mode = 0o755 if name in {"postinst", "prerm", "preinst", "postrm"} else 0o644
                 control_items.append((name, rendered, mode))
             elif rel == "control":
+                if (template_dir / "DEBIAN" / "control").is_file():
+                    continue
                 control_items.append(("control", rendered, 0o644))
             elif rel.startswith("LaunchDaemons/"):
                 arc_prefix = f"{prefix_clean}/" if prefix_clean else ""
