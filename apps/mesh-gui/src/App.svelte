@@ -91,7 +91,25 @@
     return fallback;
   }
 
+  function loadReadByPeer(): Record<string, number> {
+    if (typeof localStorage === 'undefined') return {};
+    try {
+      const parsed = JSON.parse(localStorage.getItem('freeborn-mesh-read-by-peer') || '{}');
+      if (parsed && typeof parsed === 'object') {
+        const out: Record<string, number> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'number' && Number.isFinite(v) && v >= 0) out[k] = v;
+        }
+        return out;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  }
+
   let activeTab = $state<TabId>('overview');
+  let readByPeer = $state<Record<string, number>>(loadReadByPeer());
   let appearance = $state<AppearanceConfig>(loadInitialAppearance());
   let previewAppearance = $state<AppearanceConfig | null>(null);
   const initialCirclify = loadBool('freeborn-mesh-circlify', false);
@@ -144,8 +162,10 @@
   function badgeFor(id: TabId): string | number | undefined {
     if (id === 'peers') return peerBadgeCount ?? undefined;
     if (id === 'send') {
-      const inbound = messages.filter((m) => m.direction === 'in').length;
-      return inbound > 0 ? inbound : undefined;
+      const unread = messages.filter(
+        (m) => m.direction === 'in' && m.id > (readByPeer[m.peer_id] ?? 0)
+      ).length;
+      return unread > 0 ? unread : undefined;
     }
     if (id === 'relay' && status?.relay_enabled) return 'On';
     return undefined;
@@ -167,6 +187,17 @@
       }
     } finally {
       messagesInFlight = false;
+    }
+  }
+
+  function markPeerRead(peerId: string, maxId: number) {
+    if (!peerId || maxId <= (readByPeer[peerId] ?? 0)) return;
+    const next = { ...readByPeer, [peerId]: maxId };
+    readByPeer = next;
+    try {
+      localStorage.setItem('freeborn-mesh-read-by-peer', JSON.stringify(next));
+    } catch {
+      // ignore storage errors
     }
   }
 
@@ -314,7 +345,7 @@
 </script>
 
 <div class="field-root" data-field>
-  <div class="window-drag-strip" aria-hidden="true"></div>
+  <div class="window-drag-strip" data-tauri-drag-region aria-hidden="true"></div>
   <div class="field-shell">
     <aside
       class={['sidebar-rail', { collapsed: sidebarCollapsed }]}
@@ -457,6 +488,8 @@
               onPrefillConsumed={() => (prefillPeerId = null)}
               storageMode={storageStatus.mode}
               {messages}
+              {readByPeer}
+              onMarkPeerRead={markPeerRead}
               onRefreshMessages={refreshMessages}
               onCopy={copyText}
               onNotify={notify}

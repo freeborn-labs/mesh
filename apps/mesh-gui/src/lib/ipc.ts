@@ -7,10 +7,12 @@ import type {
   MessageStorageMode,
   NearbyPeer,
   SendPayload,
+  StartVpnRequest,
   StatusReport,
   StorageModeStatus,
   StoredMessage,
-  UpdateCheckResult
+  UpdateCheckResult,
+  VpnStateResponse
 } from './types';
 
 export type UnlistenFn = () => void;
@@ -311,3 +313,71 @@ export const meshApi: MeshBridgeAPI = {
     return callCommand<UpdateCheckResult>('check_for_updates');
   }
 };
+
+// 50 MiB iOS NetworkExtension hard memory ceiling (matches tauri-plugin-weave-vpn).
+const IOS_NE_MEMORY_CEILING_BYTES = 50 * 1024 * 1024;
+
+let devVpnState: VpnStateResponse = {
+  status: 'disconnected',
+  backend: 'none',
+  tunActive: false,
+  relayEnabled: false,
+  estimatedMemoryBytes: 0,
+  memoryCeilingBytes: IOS_NE_MEMORY_CEILING_BYTES
+};
+
+/**
+ * Start the mobile VPN tunnel via `tauri-plugin-weave-vpn`.
+ * Safe no-op stub on desktop and browser previews.
+ */
+export function startVpn(
+  payload: StartVpnRequest = {}
+): Promise<IpcResult<VpnStateResponse>> {
+  if (!isTauriRuntime()) {
+    devVpnState = {
+      ...devVpnState,
+      status: 'disconnected',
+      backend: 'none',
+      tunActive: false,
+      relayEnabled: Boolean(payload.relayEndpoint)
+    };
+    return Promise.resolve({ ok: true, data: { ...devVpnState } });
+  }
+  return callCommand<VpnStateResponse>('plugin:weave-vpn|start_vpn', { payload });
+}
+
+/**
+ * Stop the mobile VPN tunnel via `tauri-plugin-weave-vpn`.
+ */
+export function stopVpn(): Promise<IpcResult<VpnStateResponse>> {
+  if (!isTauriRuntime()) {
+    devVpnState = {
+      ...devVpnState,
+      status: 'disconnected',
+      backend: 'none',
+      tunActive: false
+    };
+    return Promise.resolve({ ok: true, data: { ...devVpnState } });
+  }
+  return callCommand<VpnStateResponse>('plugin:weave-vpn|stop_vpn');
+}
+
+/**
+ * Query the current mobile VPN tunnel state via `tauri-plugin-weave-vpn`.
+ */
+export function getVpnState(): Promise<IpcResult<VpnStateResponse>> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve({ ok: true, data: { ...devVpnState } });
+  }
+  return callCommand<VpnStateResponse>('plugin:weave-vpn|get_vpn_state');
+}
+
+/**
+ * Check whether an elevated local daemon socket is available (always `false` in store builds).
+ */
+export function isRootDaemonAvailable(): Promise<IpcResult<boolean>> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve({ ok: true, data: false });
+  }
+  return callCommand<boolean>('plugin:weave-vpn|is_root_daemon_available');
+}

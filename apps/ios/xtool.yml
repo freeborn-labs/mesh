@@ -1,0 +1,5 @@
+version: 1
+bundleID: dev.freeborn.mesh
+product: FreebornMesh
+infoPath: FreebornMesh/Info.plist
+entitlementsPath: FreebornMesh/FreebornMesh.entitlements

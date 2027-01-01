@@ -10,16 +10,35 @@ interface WeaveSocketProtector {
     fun protectRawFd(fd: Int)
 }
 
+enum class WeaveStorageMode {
+    ENCRYPTED,
+    RAM_ONLY,
+    UNENCRYPTED;
+
+    companion object {
+        fun fromWire(value: String?): WeaveStorageMode = when (value?.lowercase()) {
+            "ramonly", "ram_only", "ram-only" -> RAM_ONLY
+            "unencrypted" -> UNENCRYPTED
+            else -> ENCRYPTED
+        }
+    }
+}
+
 data class WeaveEngineStatus(
-    val tunActive: Boolean,
+    val localPeerId: String = "",
+    val pairedPeerCount: Int = 0,
     val relayEnabled: Boolean,
+    val relayConfigured: Boolean = false,
+    val tunnelActive: Boolean,
+    val storageMode: WeaveStorageMode = WeaveStorageMode.ENCRYPTED,
+    val workerThreads: Int = 1,
     val estimatedMemoryBytes: Long,
     val memoryCeilingBytes: Long,
 )
 
 interface WeaveEngineBridge {
-    fun configureRelay(endpoint: String?)
-    fun setRelayMode(enabled: Boolean)
+    fun configureRelay(endpoint: String?): WeaveEngineStatus
+    fun setRelayMode(enabled: Boolean): WeaveEngineStatus
     fun startTunnel(tunFd: Int): WeaveEngineStatus
     fun stopTunnel(): WeaveEngineStatus
     fun getStatus(): WeaveEngineStatus

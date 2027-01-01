@@ -514,14 +514,19 @@
   }
 
   .log-toolbar {
+    position: absolute;
+    top: 8px;
+    right: 10px;
     display: flex;
     justify-content: flex-end;
-    padding: 8px 12px 0;
+    background: transparent;
+    user-select: none;
+    z-index: 1;
   }
 
   .log-pre {
     margin: 0;
-    padding: 8px 14px 14px;
+    padding: 12px 48px 14px 14px;
     font-size: 11.5px;
     line-height: 1.55;
     color: var(--field-secondary);

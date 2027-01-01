@@ -1,13 +1,15 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { Info } from '@lucide/svelte';
 
   interface Props {
-    text: string;
+    text?: string;
     label?: string;
     position?: 'top' | 'bottom' | 'right' | 'left';
+    children?: Snippet;
   }
 
-  let { text, label = 'More information', position = 'right' }: Props = $props();
+  let { text, label = 'More information', position = 'right', children }: Props = $props();
   let open = $state(false);
   const tipId = $props.id();
 </script>
@@ -35,7 +37,7 @@
     aria-hidden={!open}
     class={['info-tip', position, { open }]}
   >
-    {text}
+    {#if children}{@render children()}{:else}{text}{/if}
   </span>
 </span>
 
@@ -60,7 +62,7 @@
     background: transparent;
     color: var(--field-secondary);
     cursor: help;
-    transition: background-color 140ms ease, color 140ms ease;
+    transition: background-color 120ms ease, color 120ms ease;
   }
 
   .info-trigger:hover,
@@ -73,20 +75,25 @@
     position: absolute;
     z-index: 60;
     width: max-content;
-    max-width: 260px;
-    padding: 8px 12px;
-    border-radius: 14px;
+    max-width: 240px;
+    padding: 6px 10px;
+    border-radius: min(var(--field-radius-control, 10px), 10px) !important;
     border: 1px solid var(--border-strong, var(--field-border));
     background: var(--bg-surface-2, var(--field-surface));
     color: var(--text-primary, var(--field-ink));
     font-size: 12px;
-    font-weight: 450;
-    line-height: 1.45;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    font-weight: 400;
+    line-height: 1.4;
+    box-shadow: 0 6px 20px oklch(0 0 0 / 0.45);
     pointer-events: none;
     white-space: normal;
     opacity: 0;
     visibility: hidden;
+  }
+
+  .info-tip :global(code) {
+    font-family: var(--font-mono);
+    font-size: 11px;
   }
 
   .info-tip.open {
@@ -94,43 +101,37 @@
     visibility: visible;
   }
 
-  @supports (corner-shape: superellipse(2)) {
-    .info-tip {
-      corner-shape: superellipse(2);
-    }
-  }
-
   .info-tip.top {
-    bottom: calc(100% + 8px);
+    bottom: calc(100% + 6px);
     left: 50%;
-    transform: translateX(-50%) translateY(4px);
+    transform: translateX(-50%) translateY(2px);
   }
   .info-tip.top.open {
     transform: translateX(-50%) translateY(0);
   }
 
   .info-tip.bottom {
-    top: calc(100% + 8px);
+    top: calc(100% + 6px);
     left: 50%;
-    transform: translateX(-50%) translateY(-4px);
+    transform: translateX(-50%) translateY(-2px);
   }
   .info-tip.bottom.open {
     transform: translateX(-50%) translateY(0);
   }
 
   .info-tip.right {
-    left: calc(100% + 8px);
+    left: calc(100% + 6px);
     top: 50%;
-    transform: translateY(-50%) translateX(-4px);
+    transform: translateY(-50%) translateX(-2px);
   }
   .info-tip.right.open {
     transform: translateY(-50%) translateX(0);
   }
 
   .info-tip.left {
-    right: calc(100% + 8px);
+    right: calc(100% + 6px);
     top: 50%;
-    transform: translateY(-50%) translateX(4px);
+    transform: translateY(-50%) translateX(2px);
   }
   .info-tip.left.open {
     transform: translateY(-50%) translateX(0);
@@ -139,9 +140,9 @@
   @media (prefers-reduced-motion: no-preference) {
     .info-tip {
       transition:
-        opacity 180ms cubic-bezier(0.22, 0.8, 0.28, 1),
-        transform 180ms cubic-bezier(0.22, 0.8, 0.28, 1),
-        visibility 180ms cubic-bezier(0.22, 0.8, 0.28, 1);
+        opacity 120ms ease,
+        transform 120ms ease,
+        visibility 120ms ease;
     }
   }
 </style>

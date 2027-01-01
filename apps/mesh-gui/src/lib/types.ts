@@ -113,3 +113,35 @@ export interface MeshBridgeAPI {
   setDefaultMode(mode: LauncherMode): Promise<IpcResult<AppConfig>>;
   checkForUpdates(): Promise<IpcResult<UpdateCheckResult>>;
 }
+
+export type VpnBackendKind =
+  | 'none'
+  | 'androidVpnService'
+  | 'iosPacketTunnel'
+  | 'localDaemon';
+
+export type VpnStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'disconnecting'
+  | 'error';
+
+export type VpnStorageMode = 'encrypted' | 'ramOnly' | 'unencrypted';
+
+export interface StartVpnRequest {
+  relayEndpoint?: string;
+  mtu?: number;
+  storageMode?: VpnStorageMode;
+  stateDir?: string;
+}
+
+export interface VpnStateResponse {
+  status: VpnStatus;
+  backend: VpnBackendKind;
+  tunActive: boolean;
+  relayEnabled: boolean;
+  estimatedMemoryBytes: number;
+  memoryCeilingBytes: number;
+  lastError?: string;
+}

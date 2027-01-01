@@ -9,14 +9,16 @@ public protocol WeaveEventListener: AnyObject {
 /// Clean Swift adapter matching the `crates/weave-ffi` UniFFI contract.
 ///
 /// Once bindings are generated via `crates/weave-ffi/bindings/generate-bindings.sh`,
-/// drop the generated Swift files & XCFramework into `apps/ios/Frameworks/` and forward
-/// these calls directly to `WeaveEngine` from `WeaveFFI`.
+/// drop the generated Swift files & XCFramework into `apps/ios/Generated/` and forward
+/// these calls directly to `WeaveEngine` from `WeaveFFI` (mapping `EngineStatus.tunnelActive`,
+/// `relayEnabled`, `localPeerId`, `pairedPeerCount`, `memoryCeilingBytes` and `WeaveFfiError`).
 public final class WeaveBridge {
     public static let shared = WeaveBridge()
 
     private let profile: MobileResourceProfile
     private var localIdentity = "fb-ios-preview"
     private var tunnelRunning = false
+    private var relayEndpoint: String?
     private var relayEnabled = false
     private var peers: [PeerInfo] = []
     private var messages: [MessageRecord] = []
@@ -109,8 +111,25 @@ public final class WeaveBridge {
         }
     }
 
+    public func configureRelay(endpoint: String?) {
+        let trimmed = endpoint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            relayEndpoint = trimmed
+        } else {
+            relayEndpoint = nil
+            relayEnabled = false
+        }
+        emitStatus()
+    }
+
     public func setRelayMode(enabled: Bool) {
-        // Fail-closed: relay mode is explicit and never falls back silently.
+        // Fail-closed: mirrors `WeaveEngine::set_relay_mode` (`WeaveFfiError.RelayUnavailable`).
+        if enabled && relayEndpoint == nil {
+            relayEnabled = false
+            listener?.onError("cannot enable relay mode without a configured relay endpoint")
+            emitStatus()
+            return
+        }
         relayEnabled = enabled
         emitStatus()
     }

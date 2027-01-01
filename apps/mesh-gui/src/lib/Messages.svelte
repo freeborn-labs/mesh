@@ -32,6 +32,8 @@
     onPrefillConsumed?: () => void;
     storageMode: MessageStorageMode;
     messages: StoredMessage[];
+    readByPeer?: Record<string, number>;
+    onMarkPeerRead?: (peerId: string, maxId: number) => void;
     onRefreshMessages: () => Promise<void>;
     onCopy: (text: string, label: string) => void;
     onNotify: (msg: string) => void;
@@ -45,6 +47,8 @@
     onPrefillConsumed,
     storageMode,
     messages,
+    readByPeer = {},
+    onMarkPeerRead,
     onRefreshMessages,
     onCopy,
     onNotify,
@@ -182,6 +186,12 @@
   let lastMessageCount = 0;
   let scrolledUp = $state(false);
   let hasNewBelow = $state(false);
+  let firstUnreadId = $state<number | null>(null);
+
+  function unreadCountFor(peerId: string): number {
+    const cutoff = readByPeer[peerId] ?? 0;
+    return messages.filter((m) => m.peer_id === peerId && m.direction === 'in' && m.id > cutoff).length;
+  }
 
   function handleFeedScroll() {
     if (!feedEl) return;
@@ -196,13 +206,15 @@
     hasNewBelow = false;
   }
 
-  // Auto-scroll ONLY on thread switch, or when a new message arrives while already near the bottom
+  // Auto-scroll to first unread on thread switch (or bottom if caught up)
   $effect(() => {
     const peer = activePeerId;
-    const len = activeMessages.length;
+    const list = activeMessages;
+    const len = list.length;
     if (!feedEl) return;
 
     const switchedPeer = peer !== lastScrolledPeer;
+    const wasEmpty = lastMessageCount === 0;
     const grew = len > lastMessageCount;
     const nearBottom =
       feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 96;
@@ -213,10 +225,42 @@
     if (switchedPeer) {
       hasNewBelow = false;
       scrolledUp = false;
+      const cutoff = readByPeer[peer] ?? 0;
+      const firstUnread = peer
+        ? list.find((m) => m.direction === 'in' && m.id > cutoff)
+        : undefined;
+      firstUnreadId = firstUnread ? firstUnread.id : null;
+
+      if (peer && len > 0) {
+        const maxInbound = list.reduce(
+          (max, m) => (m.direction === 'in' && m.id > max ? m.id : max),
+          0
+        );
+        if (maxInbound > cutoff) {
+          onMarkPeerRead?.(peer, maxInbound);
+        }
+      }
+
       queueMicrotask(() => {
-        if (feedEl) feedEl.scrollTop = feedEl.scrollHeight;
+        if (!feedEl) return;
+        if (firstUnread) {
+          const el = feedEl.querySelector(`[data-msg-id="${firstUnread.id}"]`);
+          if (el) {
+            el.scrollIntoView({ block: 'center' });
+            return;
+          }
+        }
+        feedEl.scrollTop = feedEl.scrollHeight;
       });
     } else if (grew) {
+      const cutoff = readByPeer[peer] ?? 0;
+      const maxInbound = list.reduce(
+        (max, m) => (m.direction === 'in' && m.id > max ? m.id : max),
+        0
+      );
+      if (peer && maxInbound > cutoff && (nearBottom || wasEmpty)) {
+        onMarkPeerRead?.(peer, maxInbound);
+      }
       if (nearBottom) {
         queueMicrotask(() => {
           if (feedEl) feedEl.scrollTop = feedEl.scrollHeight;
@@ -531,6 +575,11 @@
                 {:else}
                   <span class="thread-preview empty">No messages yet</span>
                 {/if}
+                {#if unreadCountFor(peer) > 0}
+                  <span class="unread-pill" aria-label="{unreadCountFor(peer)} unread">
+                    {unreadCountFor(peer)}
+                  </span>
+                {/if}
               </span>
             </span>
           </button>
@@ -802,14 +851,21 @@
           </div>
         {:else}
           {#each activeMessages as msg, i (msg.id)}
-            <ChatBubble
-              direction={msg.direction === 'out' ? 'outgoing' : 'incoming'}
-              position={bubblePosition(activeMessages, i)}
-              body={msg.text}
-              timestamp={formatTime(msg.timestamp_ms)}
-              badge={badgeForMessage(msg)}
-              copyable
-            />
+            {#if firstUnreadId === msg.id}
+              <div class="unread-divider" role="separator" aria-label="New messages">
+                <span>New messages</span>
+              </div>
+            {/if}
+            <div data-msg-id={msg.id}>
+              <ChatBubble
+                direction={msg.direction === 'out' ? 'outgoing' : 'incoming'}
+                position={bubblePosition(activeMessages, i)}
+                body={msg.text}
+                timestamp={formatTime(msg.timestamp_ms)}
+                badge={badgeForMessage(msg)}
+                copyable
+              />
+            </div>
           {/each}
         {/if}
       </div>
@@ -1163,6 +1219,39 @@
     font-weight: 500;
   }
 
+  .unread-pill {
+    flex-shrink: 0;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent-solid);
+    color: var(--on-accent);
+    font-size: 11px;
+    font-weight: 620;
+    line-height: 18px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .unread-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 10px 0 8px;
+    font-size: 11px;
+    font-weight: 560;
+    color: var(--accent-text);
+  }
+
+  .unread-divider::before,
+  .unread-divider::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: color-mix(in srgb, var(--accent-solid) 40%, transparent);
+  }
+
   .chat-pane {
     display: flex;
     flex-direction: column;
@@ -1181,7 +1270,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 18px;
+    padding: 10px 16px;
+    min-height: 48px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
   }
@@ -1363,7 +1453,7 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 10px 18px;
+    padding: 10px 16px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface-2);
     flex-shrink: 0;

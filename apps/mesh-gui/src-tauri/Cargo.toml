@@ -22,6 +22,7 @@ semver = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 mesh-ipc = { path = "../../../crates/mesh-ipc" }
 weave-ffi = { path = "../../../crates/weave-ffi" }
+tauri-plugin-weave-vpn = { path = "../../../crates/tauri-plugin-weave-vpn" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # Reserved for desktop tray/sidecar extensions when enabled.

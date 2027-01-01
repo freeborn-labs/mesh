@@ -60,7 +60,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        // Stop `WeaveEngine.stopTunnel()` when UniFFI bindings are linked.
+        // Call `try? engine.stopTunnel()` (returns `EngineStatus`) when UniFFI bindings are linked.
         completionHandler()
     }
 
@@ -85,11 +85,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         )
 
         // Hook point for UniFFI `WeaveEngine.init(stateDir:storageMode:socketProtector:)`:
-        // - `WeaveEngine.init` defaults to `MobileResourceProfile.ios_extension()`
+        // - `storageMode` maps to `StorageMode` (`.encrypted`, `.ramOnly`, `.unencrypted`).
+        // - `WeaveEngine.init` defaults to `MobileResourceProfile::ios_extension()`
+        //   (`worker_threads: 1`, `packet_ring_slots: 64`, `packet_buffer_bytes: 1400`,
+        //   `max_messages_per_peer: 100`, `max_cached_peers: 32`, `max_message_bytes: 1800`),
         //   keeping estimated RAM strictly below `Self.memoryCeilingBytes` (50 MiB).
-        // - Call `engine.configureRelay(endpoint: relayEndpoint)` and
-        //   `engine.setRelayMode(enabled: relayEndpoint != nil)` (fail-closed).
-        // - Pass `packetFlow` tunnel fd into `engine.startTunnel(tunFd:)`.
+        // - Call `try engine.configureRelay(endpoint: relayEndpoint)` (-> `EngineStatus`) and
+        //   `try engine.setRelayMode(enabled: relayEndpoint != nil)` (-> `EngineStatus`,
+        //   fail-closed: throws `WeaveFfiError.RelayUnavailable` if no endpoint is configured).
+        // - Pass `packetFlow` tunnel fd into `try engine.startTunnel(tunFd:)` (-> `EngineStatus`).
         _ = (storageMode, relayEndpoint, Self.memoryCeilingBytes)
     }
 }

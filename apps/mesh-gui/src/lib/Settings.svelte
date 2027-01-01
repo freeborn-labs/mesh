@@ -68,7 +68,7 @@
     storageStatus.mode === 'encrypted'
       ? 'Encrypted at rest on this device using your local identity key.'
       : storageStatus.mode === 'ram_only'
-        ? 'Stored in memory only. Cleared automatically when the daemon stops.'
+        ? 'Encrypted in memory with an ephemeral session key. Zero disk writes; discarded on exit.'
         : 'Saved as plaintext JSONL on disk. Anyone with local file access can read messages.'
   );
 
@@ -473,14 +473,13 @@
 </section>
 
 <section class="surface-card">
-  <div class="card-head" style="align-items:center; margin-bottom:10px;">
+  <div class="card-head" style="align-items:center; margin-bottom:0;">
     <div class="title-row">
       <h2 class="card-title">Message Storage</h2>
-      <InfoTip
-        text="Encrypted uses XChaCha20-Poly1305 with a BLAKE3 key derived from your local identity. RAM-Only writes zero plaintext or ciphertext to disk."
-        label="About message storage"
-        position="right"
-      />
+      <InfoTip text={storageNote} label="About message storage" position="right" />
+      {#if storageStatus.mode === 'unencrypted'}
+        <AlertTriangle size={13} class="warn-icon" aria-hidden="true" />
+      {/if}
     </div>
     <div class="seg-control" role="radiogroup" aria-label="Message storage mode" style="flex:none;">
       <button
@@ -515,13 +514,6 @@
       </button>
     </div>
   </div>
-
-  <p class="card-desc storage-note">
-    {#if storageStatus.mode === 'unencrypted'}
-      <AlertTriangle size={13} class="warn-icon" aria-hidden="true" />
-    {/if}
-    {storageNote}
-  </p>
 
   {#if pendingStorageMode}
     <div class="surface-inset inline-feedback storage-confirm">
@@ -664,6 +656,11 @@
   <div class="card-head" style="align-items:center;">
     <div class="title-row">
       <h2 class="card-title">Diagnostics</h2>
+      <InfoTip
+        text="Run diagnostics to verify daemon connectivity."
+        label="About diagnostics"
+        position="right"
+      />
       {#if diagResult}
         <span class="meta-pill">{diagResult.latencyMs} ms</span>
       {/if}
@@ -739,8 +736,6 @@
         <span class="card-desc">{diagResult.error}</span>
       </div>
     {/if}
-  {:else}
-    <div class="field-hint">Run diagnostics to verify daemon connectivity.</div>
   {/if}
 </section>
 
@@ -748,11 +743,9 @@
   <div class="card-head" style="align-items:center;">
     <div class="title-row">
       <h2 class="card-title">Updates</h2>
-      <InfoTip
-        text="Read-only check against downloads.freeborn.dev/mesh/latest.json. Only runs when clicked; never auto-downloads or executes updates."
-        label="About update checks"
-        position="right"
-      />
+      <InfoTip label="About update checks" position="right">
+        Checks <code>latest.json</code> on click only. Never auto-downloads or runs updates.
+      </InfoTip>
       {#if updateResult}
         <span class="meta-pill">
           {updateResult.updateAvailable ? `v${updateResult.latestVersion} available` : 'Up to date'}
@@ -771,9 +764,16 @@
   </div>
 
   {#if updateError}
-    <div class="surface-inset inline-feedback" style="margin-top:8px;">
+    <div class="surface-inset inline-feedback" style="margin-top:8px; flex-wrap:wrap; min-width:0;">
       <FieldBadge label="Error" tone="red" />
-      <span class="card-desc">{updateError}</span>
+      <span class="card-desc" style="min-width:0; flex:1; overflow-wrap:anywhere;">
+        {updateError.toLowerCase().includes('https')
+          ? 'HTTPS required to verify updates. Verify artifacts manually with minisign.'
+          : updateError}
+      </span>
+      {#if updateError.toLowerCase().includes('https')}
+        <InfoTip text={updateError} label="Raw update error details" position="left" />
+      {/if}
     </div>
   {:else if updateResult}
     <div class="checklist">
@@ -815,11 +815,11 @@
         label={updateResult.minisignKeyPinned ? 'minisign' : 'minisign placeholder'}
         tone={updateResult.minisignKeyPinned ? 'green' : 'neutral'}
       />
-      <span class="card-desc">{updateResult.verificationNotice}</span>
-    </div>
-  {:else}
-    <div class="field-hint">
-      No automatic background update checks. Click “Check for Updates” to fetch the latest release manifest.
+      <InfoTip
+        text={updateResult.verificationNotice}
+        label="Update verification details"
+        position="right"
+      />
     </div>
   {/if}
 </section>
@@ -959,14 +959,7 @@
     padding: 2px 4px 0;
   }
 
-  .storage-note {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    margin: 0;
-  }
-
-  .storage-note :global(.warn-icon) {
+  .title-row :global(.warn-icon) {
     color: var(--warning);
     flex: none;
   }

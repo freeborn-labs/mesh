@@ -1,7 +1,7 @@
 import Foundation
 
 public let kAppGroupIdentifier = "group.dev.freeborn.mesh"
-public let kTunnelBundleIdentifier = "dev.freeborn.mesh.tunnel"
+public let kTunnelBundleIdentifier = "dev.freeborn.mesh.PacketTunnel"
 
 /// Mirrors `weave_tun::MobileResourceProfile` to stay strictly under Apple's
 /// 50 MB `NEPacketTunnelProvider` memory ceiling.
