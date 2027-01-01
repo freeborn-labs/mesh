@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal permissions for Freeborn Mesh unified client",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "weave-vpn:allow-start-vpn",
+    "weave-vpn:allow-stop-vpn",
+    "weave-vpn:allow-get-vpn-state",
+    "weave-vpn:allow-is-root-daemon-available"
+  ]
+}

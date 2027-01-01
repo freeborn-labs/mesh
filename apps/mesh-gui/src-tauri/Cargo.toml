@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "freeborn-mesh-gui"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Freeborn Mesh unified desktop and mobile Tauri v2 client"
+
+[lib]
+name = "freeborn_mesh_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+mesh-ipc = { path = "../../../crates/mesh-ipc" }
+weave-ffi = { path = "../../../crates/weave-ffi" }
+tauri-plugin-weave-vpn = { path = "../../../crates/tauri-plugin-weave-vpn" }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Reserved for desktop tray/sidecar extensions when enabled.

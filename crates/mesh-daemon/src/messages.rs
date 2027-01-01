@@ -235,6 +235,67 @@ fn read_jsonl_records(path: &Path) -> Result<Vec<StoredMessage>> {
     Ok(out)
 }
 
+struct SealedRamText {
+    nonce: [u8; 24],
+    ciphertext: Vec<u8>,
+}
+
+impl Drop for SealedRamText {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.nonce.zeroize();
+        self.ciphertext.zeroize();
+    }
+}
+
+fn generate_ephemeral_ram_key() -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    let _ = getrandom::fill(&mut *key);
+    key
+}
+
+fn ram_aad(id: u64) -> [u8; 24] {
+    let mut aad = [0u8; 24];
+    aad[..16].copy_from_slice(b"freeborn-ram-v1:");
+    aad[16..].copy_from_slice(&id.to_be_bytes());
+    aad
+}
+
+fn seal_ram_text(key: &[u8; 32], id: u64, text: &str) -> Result<SealedRamText> {
+    let mut nonce = [0u8; 24];
+    getrandom::fill(&mut nonce)
+        .map_err(|err| anyhow::anyhow!("CSPRNG failed for RAM message nonce: {err}"))?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let aad = ram_aad(id);
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: text.as_bytes(),
+                aad: &aad,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("failed to encrypt RAM message"))?;
+    Ok(SealedRamText { nonce, ciphertext })
+}
+
+fn open_ram_text(key: &[u8; 32], id: u64, sealed: &SealedRamText) -> Option<String> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let aad = ram_aad(id);
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&sealed.nonce),
+                Payload {
+                    msg: &sealed.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .ok()?,
+    );
+    String::from_utf8(plain.to_vec()).ok()
+}
+
 struct StoredEntry {
     id: u64,
     peer_id: String,
@@ -270,11 +331,12 @@ impl StoredEntry {
         }
     }
 }
-
 struct StoreInner {
     mode: MessageStorageMode,
     state_dir: Option<PathBuf>,
     key: Option<Zeroizing<[u8; 32]>>,
+    ram_key: Zeroizing<[u8; 32]>,
+    sealed_ram: HashMap<u64, SealedRamText>,
     seq: u64,
     threads: HashMap<String, VecDeque<StoredEntry>>,
 }
@@ -302,22 +364,40 @@ impl StoreInner {
         enc || jsonl
     }
 
-    fn push_memory(&mut self, msg: StoredEntry) -> bool {
+    fn push_memory(&mut self, mut msg: StoredEntry) -> bool {
+        if self.mode == MessageStorageMode::RamOnly
+            && let Ok(sealed) = seal_ram_text(&self.ram_key, msg.id, &msg.text)
+        {
+            self.sealed_ram.insert(msg.id, sealed);
+            msg.text.clear();
+        }
         let queue = self.threads.entry(msg.peer_id.clone()).or_default();
         let mut evicted = false;
         while queue.len() >= MAX_MESSAGES_PER_PEER {
-            queue.pop_front();
+            if let Some(removed) = queue.pop_front() {
+                self.sealed_ram.remove(&removed.id);
+            }
             evicted = true;
         }
         queue.push_back(msg);
         evicted
     }
 
+    fn materialize(&self, entry: &StoredEntry) -> StoredMessage {
+        let mut msg = entry.to_stored();
+        if let Some(sealed) = self.sealed_ram.get(&entry.id)
+            && let Some(text) = open_ram_text(&self.ram_key, entry.id, sealed)
+        {
+            msg.text = text;
+        }
+        msg
+    }
+
     fn all_messages(&self) -> Vec<StoredMessage> {
         let mut all: Vec<StoredMessage> = self
             .threads
             .values()
-            .flat_map(|q| q.iter().map(StoredEntry::to_stored))
+            .flat_map(|q| q.iter().map(|m| self.materialize(m)))
             .collect();
         all.sort_by_key(|m| m.id);
         all
@@ -382,7 +462,14 @@ impl StoreInner {
         let mut pruned = false;
         for queue in self.threads.values_mut() {
             let before = queue.len();
-            queue.retain(|m| m.expires_at_ms.is_none_or(|exp| exp > now_ms));
+            let sealed_ram = &mut self.sealed_ram;
+            queue.retain(|m| {
+                let keep = m.expires_at_ms.is_none_or(|exp| exp > now_ms);
+                if !keep {
+                    sealed_ram.remove(&m.id);
+                }
+                keep
+            });
             if queue.len() != before {
                 pruned = true;
             }
@@ -408,6 +495,8 @@ impl MessageStore {
                 mode: MessageStorageMode::RamOnly,
                 state_dir: None,
                 key: None,
+                ram_key: generate_ephemeral_ram_key(),
+                sealed_ram: HashMap::new(),
                 seq: 0,
                 threads: HashMap::new(),
             }),
@@ -453,6 +542,7 @@ impl MessageStore {
 
         let mut max_id = 0u64;
         guard.threads.clear();
+        guard.sealed_ram.clear();
         guard.seq = 0;
         let mut evicted = false;
         for msg in loaded {
@@ -590,7 +680,7 @@ impl MessageStore {
             Some(peer) => guard
                 .threads
                 .get(peer)
-                .map(|q| q.iter().map(StoredEntry::to_stored).collect())
+                .map(|q| q.iter().map(|m| guard.materialize(m)).collect())
                 .unwrap_or_default(),
             None => guard.all_messages(),
         }
@@ -601,10 +691,17 @@ impl MessageStore {
             return 0;
         };
         let removed = match peer_id {
-            Some(peer) => guard.threads.remove(peer).map_or(0, |q| q.len()),
+            Some(peer) => guard.threads.remove(peer).map_or(0, |q| {
+                let len = q.len();
+                for m in q {
+                    guard.sealed_ram.remove(&m.id);
+                }
+                len
+            }),
             None => {
                 let count: usize = guard.threads.values().map(|q| q.len()).sum();
                 guard.threads.clear();
+                guard.sealed_ram.clear();
                 count
             }
         };

@@ -54,7 +54,8 @@ interface WeaveEventListener {
 }
 
 interface WeaveEngineAdapter {
-    fun init(stateDir: String, storageMode: StorageMode, socketProtector: SocketProtector)
+    fun init(stateDir: String, storageMode: StorageMode, socketProtector: SocketProtector? = null)
+    fun configureRelay(endpoint: String?)
     fun getLocalIdentity(): String
     fun listPeers(): List<PeerInfo>
     fun pairPeer(uriOrCode: String): PeerInfo
@@ -73,10 +74,20 @@ interface WeaveEngineAdapter {
 /**
  * In-memory stub adapter used until `crates/weave-ffi` native JNI `.so` libraries
  * are built and staged into `app/src/main/jniLibs/`.
+ *
+ * When delegating to UniFFI `uniffi.weave_ffi.WeaveEngine`, map:
+ * - `EngineStatus.tunnelActive` -> `MeshStatus.tunnelRunning`
+ * - `EngineStatus.relayEnabled` -> `MeshStatus.relayModeEnabled`
+ * - `EngineStatus.localPeerId` -> `MeshStatus.localIdentity`
+ * - `EngineStatus.pairedPeerCount` -> `MeshStatus.peerCount`
+ * - `WeaveFfiError` variants (`InvalidArgument`, `InvalidPeerId`, `PeerNotFound`,
+ *   `RelayUnavailable`, `TunnelError`, `SocketProtectFailed`, `InsecureState`,
+ *   `CryptoError`, `StorageError`, `IoError`, `InternalState`) -> `WeaveEventListener.onError`.
  */
 object WeaveEngineBridge : WeaveEngineAdapter {
     private var localId: String = "unbound-local-preview"
     private var tunnelRunning: Boolean = false
+    private var relayEndpoint: String? = null
     private var relayEnabled: Boolean = false
     private var protector: SocketProtector? = null
     private var listener: WeaveEventListener? = null
@@ -86,11 +97,22 @@ object WeaveEngineBridge : WeaveEngineAdapter {
     override fun init(
         stateDir: String,
         storageMode: StorageMode,
-        socketProtector: SocketProtector,
+        socketProtector: SocketProtector?,
     ) {
         protector = socketProtector
         if (localId == "unbound-local-preview") {
             localId = "fb-android-preview"
+        }
+        emitStatus()
+    }
+
+    override fun configureRelay(endpoint: String?) {
+        val trimmed = endpoint?.trim()
+        if (trimmed.isNullOrEmpty()) {
+            relayEndpoint = null
+            relayEnabled = false
+        } else {
+            relayEndpoint = trimmed
         }
         emitStatus()
     }
@@ -151,7 +173,13 @@ object WeaveEngineBridge : WeaveEngineAdapter {
     }
 
     override fun setRelayMode(enabled: Boolean) {
-        // Fail-closed: toggling relay state updates routing strictly according to explicit choice.
+        // Fail-closed: mirrors `WeaveEngine::set_relay_mode` (`WeaveFfiError::RelayUnavailable`).
+        if (enabled && relayEndpoint == null) {
+            relayEnabled = false
+            listener?.onError("cannot enable relay mode without a configured relay endpoint")
+            emitStatus()
+            return
+        }
         relayEnabled = enabled
         emitStatus()
     }

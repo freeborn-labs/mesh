@@ -78,6 +78,12 @@ interface WeaveEngine {
     [Throws=WeaveFfiError, Name=init]
     constructor(string state_dir, StorageMode storage_mode, SocketProtector? socket_protector);
 
+    // Note: `WeaveEngine::init_with_profile(..., profile: weave_tun::MobileResourceProfile)`
+    // is exported in Rust (`worker_threads: u8`, `packet_ring_slots: usize`,
+    // `packet_buffer_bytes: usize`, `max_messages_per_peer: usize`,
+    // `max_cached_peers: usize`, `max_message_bytes: usize`). It is omitted from the UDL
+    // until those `usize` fields are mapped to fixed-width `u64` or a UniFFI custom type.
+
     [Throws=WeaveFfiError]
     void set_event_listener(WeaveEventListener? listener);
 
