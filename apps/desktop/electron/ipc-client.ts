@@ -12,7 +12,7 @@ import type {
 export const DEFAULT_SOCKET_PATH = '/tmp/freeborn-meshd.sock';
 export const MAX_REQUEST_BYTES = 65536;
 export const SOCKET_TIMEOUT_MS = 5000;
-const MAX_RESPONSE_BYTES = 262144;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
 const PEER_ID_REGEX = /^[0-9a-f]{64}$/;
 
 interface RawDaemonRequest {
