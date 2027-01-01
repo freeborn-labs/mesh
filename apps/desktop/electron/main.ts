@@ -1,9 +1,8 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
-import { spawn, type ChildProcess } from 'node:child_process';
-import fsSync from 'node:fs';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import {
   DEFAULT_SOCKET_PATH,
   clearMessages,
@@ -27,78 +26,140 @@ import {
   runCliDelegation,
   writeLauncherMode
 } from './launcher';
-import type { AppConfig, CertFileResult, IpcResult, LauncherMode } from './types';
+import { ensureDaemonRunning, stopManagedDaemon } from './sidecar';
+import { checkForUpdates } from './updater';
+import type { AppConfig, CertFileResult, IpcResult, LauncherMode, StatusReport } from './types';
 
 const MAX_CERT_BYTES = 65536;
 const envSocket = process.env.FREEBORN_MESH_SOCKET?.trim();
 const envDefaultMode = normalizeLauncherMode(process.env.FREEBORN_MESH_DEFAULT_MODE);
 let currentSocketPath = envSocket || DEFAULT_SOCKET_PATH;
 let mainWindow: BrowserWindow | null = null;
-let managedDaemon: ChildProcess | null = null;
+let tray: Tray | null = null;
+let trayStatusLabel = 'Daemon Offline';
+let quitCleanupStarted = false;
+let quitCleanupDone = false;
 
-function findDaemonBinary(): string | null {
-  const candidates = [
-    process.env.FREEBORN_MESH_DAEMON?.trim(),
-    path.join(process.resourcesPath, 'freeborn-meshd'),
-    path.join(app.getAppPath(), '../../target/release/freeborn-meshd'),
-    path.join(app.getAppPath(), '../../target/debug/freeborn-meshd')
-  ].filter((c): c is string => Boolean(c));
-
-  for (const candidate of candidates) {
-    try {
-      fsSync.accessSync(candidate, fsSync.constants.X_OK);
-      return candidate;
-    } catch {
-      // try next candidate
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
     }
   }
-  return null;
+  return (crc ^ 0xffffffff) >>> 0;
 }
 
-async function ensureDaemonRunning(): Promise<void> {
-  const probe = await fetchStatus(currentSocketPath);
-  if (probe.ok) return;
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
 
-  const binary = findDaemonBinary();
-  if (!binary) return;
-
-  const stateDir = path.join(app.getPath('userData'), 'daemon');
-  await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
-  const statePath = path.join(stateDir, 'state.json');
-
-  let exited = false;
-  const child = spawn(binary, [], {
-    env: {
-      ...process.env,
-      FREEBORN_MESH_SOCKET: currentSocketPath,
-      FREEBORN_MESH_STATE: process.env.FREEBORN_MESH_STATE?.trim() || statePath
-    },
-    stdio: 'ignore'
-  });
-  managedDaemon = child;
-  child.on('error', () => {
-    exited = true;
-    if (managedDaemon === child) {
-      managedDaemon = null;
+function createTrayIcon(): Electron.NativeImage {
+  const size = 16;
+  const raw = Buffer.alloc((size * 4 + 1) * size);
+  for (let y = 0; y < size; y++) {
+    const rowStart = y * (size * 4 + 1);
+    raw[rowStart] = 0; // filter byte: None
+    for (let x = 0; x < size; x++) {
+      const dx = Math.abs(x - 7.5);
+      const dy = Math.abs(y - 7.5);
+      const dist = dx + dy;
+      const inOuterRing = dist >= 4.2 && dist <= 6.2;
+      const inCenter = dx <= 1.2 && dy <= 1.2;
+      const px = rowStart + 1 + x * 4;
+      if (inOuterRing || inCenter) {
+        raw[px] = 0;
+        raw[px + 1] = 0;
+        raw[px + 2] = 0;
+        raw[px + 3] = 255;
+      }
     }
-  });
-  child.on('exit', () => {
-    exited = true;
-    if (managedDaemon === child) {
-      managedDaemon = null;
-    }
-  });
-
-  for (let i = 0; i < 30; i++) {
-    if (exited) return;
-    try {
-      const stat = await fs.stat(currentSocketPath);
-      if (stat.isSocket()) return;
-    } catch {
-      // wait for daemon socket
-    }
-    await new Promise((r) => setTimeout(r, 100));
   }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const png = Buffer.concat([
+    signature,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0))
+  ]);
+
+  const icon = nativeImage.createFromBuffer(png, { scaleFactor: 1.0 });
+  if (process.platform === 'darwin') {
+    icon.setTemplateImage(true);
+  }
+  return icon;
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function updateTrayMenu(): void {
+  if (!tray) return;
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Open Freeborn Mesh',
+      click: () => showMainWindow()
+    },
+    {
+      label: trayStatusLabel,
+      enabled: false
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit',
+      click: () => {
+        app.quit();
+      }
+    }
+  ]);
+  tray.setToolTip(`Freeborn Mesh — ${trayStatusLabel}`);
+  tray.setContextMenu(menu);
+}
+
+function setTrayStatus(report: StatusReport | null): void {
+  const nextLabel = !report
+    ? 'Daemon Offline'
+    : report.relay_enabled === true
+      ? 'Relay Mode'
+      : 'Direct P2P';
+  if (nextLabel !== trayStatusLabel) {
+    trayStatusLabel = nextLabel;
+    updateTrayMenu();
+  }
+}
+
+function createTray(): void {
+  if (tray) return;
+  tray = new Tray(createTrayIcon());
+  tray.on('click', () => {
+    showMainWindow();
+  });
+  updateTrayMenu();
 }
 
 function buildConfig(): AppConfig {
@@ -113,7 +174,9 @@ function buildConfig(): AppConfig {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('mesh:get-status', async () => {
-    return fetchStatus(currentSocketPath);
+    const res = await fetchStatus(currentSocketPath);
+    setTrayStatus(res.ok && res.data ? res.data : null);
+    return res;
   });
 
   ipcMain.handle('mesh:pair-peer', async (_event, peerId: unknown) => {
@@ -152,11 +215,20 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('mesh:set-relay', async (_event, enabled: unknown) => {
-    return setRelay(currentSocketPath, enabled);
+    const res = await setRelay(currentSocketPath, enabled);
+    if (res.ok && typeof enabled === 'boolean') {
+      trayStatusLabel = enabled ? 'Relay Mode' : 'Direct P2P';
+      updateTrayMenu();
+    }
+    return res;
   });
 
   ipcMain.handle('mesh:send-message', async (_event, payload: unknown) => {
     return sendMessage(currentSocketPath, payload);
+  });
+
+  ipcMain.handle('mesh:check-for-updates', async () => {
+    return checkForUpdates(app.getVersion());
   });
 
   ipcMain.handle('mesh:get-config', async (): Promise<IpcResult<AppConfig>> => {
@@ -318,35 +390,44 @@ if (launcherDecision.mode === 'cli') {
 } else {
   app.whenReady().then(async () => {
     registerIpcHandlers();
-    await ensureDaemonRunning();
+    createTray();
+    await ensureDaemonRunning({
+      socketPath: currentSocketPath,
+      userDataPath: app.getPath('userData'),
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      appPath: app.getAppPath()
+    });
+    const initialStatus = await fetchStatus(currentSocketPath);
+    setTrayStatus(initialStatus.ok && initialStatus.data ? initialStatus.data : null);
     createWindow();
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createWindow();
-      }
+      showMainWindow();
+    });
+  });
+
+  app.on('before-quit', (event) => {
+    if (quitCleanupDone) return;
+    event.preventDefault();
+    if (quitCleanupStarted) return;
+    quitCleanupStarted = true;
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
+    void stopManagedDaemon().finally(() => {
+      quitCleanupDone = true;
+      app.quit();
     });
   });
 
   app.on('will-quit', () => {
-    const daemon = managedDaemon;
-    managedDaemon = null;
-    if (daemon && daemon.exitCode === null && !daemon.killed) {
-      daemon.kill('SIGTERM');
-      const forceKillTimer = setTimeout(() => {
-        if (daemon.exitCode === null) {
-          try {
-            daemon.kill('SIGKILL');
-          } catch {
-            // process already exited
-          }
-        }
-      }, 2000);
-      forceKillTimer.unref();
-      daemon.once('exit', () => {
-        clearTimeout(forceKillTimer);
-      });
+    if (tray) {
+      tray.destroy();
+      tray = null;
     }
+    void stopManagedDaemon();
   });
 
   app.on('window-all-closed', () => {

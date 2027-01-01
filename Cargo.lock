@@ -2070,6 +2070,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "weave-ffi"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "weave-crypto",
+ "weave-proto",
+ "weave-transport",
+ "weave-tun",
+ "zeroize",
+]
+
+[[package]]
 name = "weave-proto"
 version = "0.1.0"
 dependencies = [

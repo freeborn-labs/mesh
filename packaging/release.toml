@@ -1,95 +1,99 @@
-# Declarative release & packaging matrix for Freeborn Mesh (Stage 1 POC).
+# Declarative release & packaging matrix for Freeborn Mesh.
 #
-# Status values:
-#   implemented  - built, tested, and ready for its scoped environment
-#   experimental - working local POC / dev target; not audited or production-ready
-#   planned      - design/stub only; not yet built or validated
-#   unsupported  - explicitly out of scope
+# The release version is read dynamically from root Cargo.toml
+# ([workspace.package].version) — do NOT duplicate a version string here.
+# Zero secrets belong in this file.
 
-[project]
-name = "freeborn-mesh"
-version = "0.1.0"
+[app]
+name = "Freeborn Mesh"
+slug = "freeborn-mesh"
+id = "dev.freeborn.mesh"
+homepage = "https://freeborn.dev"
+downloads_base_url = "https://downloads.freeborn.dev/mesh"
+repository = "https://github.com/freeborn-labs/mesh"
 license = "AGPL-3.0-or-later"
-source_epoch = 0
 
-[targets.linux-x86_64]
-status = "experimental"
-platform = "linux"
+[targets.linux]
+description = "Linux daemon, CLI, relay, and systemd unit"
+format = "tar.gz"
+binaries = ["freeborn-meshd", "freeborn-mesh", "weave-relay"]
+extra_files = [
+  "packaging/linux/freeborn-meshd.service",
+  "README.md",
+  "TRANSPORT_POLICY.md",
+  "LICENSE",
+  "LICENSE-EXCEPTIONS.md",
+]
+
+[[targets.linux.arches]]
+id = "linux-x86_64"
 arch = "x86_64"
 rust_target = "x86_64-unknown-linux-gnu"
-format = "tar.gz"
-description = "Linux x86_64 CLI, daemon, and relay (local/container POC; TUN requires CAP_NET_ADMIN)"
-binaries = ["freeborn-meshd", "freeborn-mesh", "weave-relay"]
-extra_files = [
-  "packaging/linux/freeborn-meshd.service",
-  "README.md",
-  "TRANSPORT_POLICY.md",
-  "LICENSE",
-  "LICENSE-EXCEPTIONS.md",
-]
 
-[targets.linux-aarch64]
-status = "experimental"
-platform = "linux"
+[[targets.linux.arches]]
+id = "linux-aarch64"
 arch = "aarch64"
 rust_target = "aarch64-unknown-linux-gnu"
+
+[targets.desktop]
+description = "Electron + Svelte 5 (@freeborn-labs/field) desktop GUI"
+app_dir = "apps/desktop"
+artifacts_dir = "apps/desktop/release"
+fallback_dir = "apps/desktop/dist"
+artifact_extensions = [".AppImage", ".deb", ".dmg", ".exe", ".zip", ".blockmap"]
+
+[targets.android_root_zip]
+description = "Magisk / KernelSU / APatch module zip for rooted Android"
+format = "zip"
+arch = "arm64-v8a"
+rust_target = "aarch64-linux-android"
+template_dir = "packaging/android-root-zip"
+binaries = ["freeborn-meshd"]
+
+[targets.ios_deb]
+description = "Jailbroken iOS Debian packages (Rootful, Rootless, RootHide)"
+format = "deb"
+rust_target = "aarch64-apple-ios"
+template_dir = "packaging/ios-deb"
+binaries = ["freeborn-meshd"]
+
+[[targets.ios_deb.arches]]
+id = "ios-deb-iphoneos-arm"
+arch = "iphoneos-arm"
+layout = "rootful"
+prefix = ""
+
+[[targets.ios_deb.arches]]
+id = "ios-deb-iphoneos-arm64"
+arch = "iphoneos-arm64"
+layout = "rootless"
+prefix = "/var/jb"
+
+[[targets.ios_deb.arches]]
+id = "ios-deb-iphoneos-arm64e"
+arch = "iphoneos-arm64e"
+layout = "roothide"
+prefix = "/var/jb"
+
+[targets.macos]
+description = "macOS CLI, daemon, and relay (built in CI release matrix)"
 format = "tar.gz"
-description = "Linux aarch64 CLI, daemon, and relay (e.g., Raspberry Pi target; unvalidated on real hardware)"
 binaries = ["freeborn-meshd", "freeborn-mesh", "weave-relay"]
 extra_files = [
-  "packaging/linux/freeborn-meshd.service",
   "README.md",
   "TRANSPORT_POLICY.md",
   "LICENSE",
   "LICENSE-EXCEPTIONS.md",
 ]
 
-[targets.macos-x86_64]
-status = "experimental"
-platform = "macos"
-arch = "x86_64"
-rust_target = "x86_64-apple-darwin"
-format = "tar.gz"
-description = "macOS x86_64 local dev CLI, daemon, and relay (no macOS TUN validation yet)"
-binaries = ["freeborn-meshd", "freeborn-mesh", "weave-relay"]
-extra_files = [
-  "README.md",
-  "TRANSPORT_POLICY.md",
-  "LICENSE",
-  "LICENSE-EXCEPTIONS.md",
-]
-
-[targets.macos-aarch64]
-status = "planned"
-platform = "macos"
+[[targets.macos.arches]]
+id = "macos-aarch64"
 arch = "aarch64"
 rust_target = "aarch64-apple-darwin"
-format = "tar.gz"
-description = "macOS Apple Silicon CLI, daemon, and relay (rustup target not installed on current host)"
-binaries = ["freeborn-meshd", "freeborn-mesh", "weave-relay"]
-extra_files = [
-  "README.md",
-  "TRANSPORT_POLICY.md",
-  "LICENSE",
-  "LICENSE-EXCEPTIONS.md",
-]
 
-[targets.desktop-electron]
-status = "experimental"
-platform = "cross-desktop"
-arch = "host"
-format = "dir"
-description = "Electron + Svelte 5 + @freeborn-labs/field desktop app (apps/desktop) talking to freeborn-meshd via IPC"
-binaries = []
-extra_files = ["apps/desktop/package.json"]
-
-[targets.windows-x86_64]
-status = "planned"
-platform = "windows"
-arch = "x86_64"
-rust_target = "x86_64-pc-windows-msvc"
+[targets.windows]
+description = "Windows x86_64 CLI, daemon, and relay (built in CI release matrix)"
 format = "zip"
-description = "Windows x86_64 CLI and daemon (blocked on named-pipe IPC backend and Windows TUN support)"
 binaries = ["freeborn-meshd.exe", "freeborn-mesh.exe", "weave-relay.exe"]
 extra_files = [
   "README.md",
@@ -97,42 +101,7 @@ extra_files = [
   "LICENSE",
 ]
 
-[targets.android-vpnservice]
-status = "planned"
-platform = "android"
-arch = "arm64-v8a"
-rust_target = "aarch64-linux-android"
-format = "aar"
-description = "Ordinary (non-rooted) Android via VpnService + SocketProtector + JNI/cargo-ndk (SDK/NDK missing locally)"
-binaries = []
-extra_files = []
-
-[targets.android-root-zip]
-status = "planned"
-platform = "android-root"
-arch = "arm64-v8a"
-rust_target = "aarch64-linux-android"
-format = "zip"
-description = "Opt-in rooted Android Magisk/KernelSU/APatch module stub (not yet built)"
-binaries = []
-extra_files = ["packaging/android-root-zip/module.prop"]
-
-[targets.ios-ne]
-status = "planned"
-platform = "ios"
-arch = "arm64"
-rust_target = "aarch64-apple-ios"
-format = "xcframework"
-description = "Ordinary (non-jailbroken) iOS via NEPacketTunnelProvider + XCFramework/C-ABI (Xcode missing locally)"
-binaries = []
-extra_files = []
-
-[targets.ios-deb]
-status = "planned"
-platform = "ios-jailbroken"
-arch = "iphoneos-arm64"
-rust_target = "aarch64-apple-ios"
-format = "deb"
-description = "Jailbroken iOS Debian package stub (not yet built)"
-binaries = []
-extra_files = ["packaging/ios-deb/control"]
+[[targets.windows.arches]]
+id = "windows-x86_64"
+arch = "x86_64"
+rust_target = "x86_64-pc-windows-msvc"

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Pre-remove script for Freeborn Mesh jailbreak .deb packages.
+# Parameterized via {{PREFIX}} ("" Rootful, "/var/jb" Rootless / RootHide).
+set -e
+
+PREFIX="{{PREFIX}}"
+PLIST_PATH="${PREFIX}/Library/LaunchDaemons/dev.freeborn.meshd.plist"
+
+if [ -f "$PLIST_PATH" ] && command -v launchctl >/dev/null 2>&1; then
+  if ! launchctl bootout system "$PLIST_PATH" >/dev/null 2>&1; then
+    launchctl unload -w "$PLIST_PATH" >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

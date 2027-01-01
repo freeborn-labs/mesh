@@ -75,6 +75,21 @@ export interface StorageModeStatus {
   disk_files_present: boolean;
 }
 
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  publishedAt: string | null;
+  notesUrl: string | null;
+  checksumsUrl: string | null;
+  signatureUrl: string | null;
+  manifestUrl: string;
+  minisignKeyPinned: boolean;
+  minisignKeyHint: string;
+  verificationNotice: string;
+  checkedAt: string;
+}
+
 export interface MeshBridgeAPI {
   getStatus(): Promise<IpcResult<StatusReport>>;
   pairPeer(peerId: string): Promise<IpcResult<string>>;
@@ -95,4 +110,5 @@ export interface MeshBridgeAPI {
   getConfig(): Promise<IpcResult<AppConfig>>;
   setSocketPath(socketPath: string): Promise<IpcResult<AppConfig>>;
   setDefaultMode(mode: LauncherMode): Promise<IpcResult<AppConfig>>;
+  checkForUpdates(): Promise<IpcResult<UpdateCheckResult>>;
 }

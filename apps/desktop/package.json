@@ -12,7 +12,12 @@
     "build:electron": "tsc -p tsconfig.electron.json && node -e \"require('fs').writeFileSync('dist-electron/package.json', JSON.stringify({type:'commonjs'},null,2)+'\\n')\"",
     "build": "npm run build:renderer && npm run build:electron",
     "typecheck": "svelte-check --tsconfig ./tsconfig.json && tsc -p tsconfig.electron.json --noEmit",
-    "start": "electron ."
+    "start": "electron .",
+    "dist": "CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --config electron-builder.yml",
+    "dist:dir": "CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --config electron-builder.yml --dir",
+    "dist:mac": "CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --config electron-builder.yml --mac --arm64",
+    "dist:linux": "CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --config electron-builder.yml --linux --x64 --arm64",
+    "dist:win": "CSC_IDENTITY_AUTO_DISCOVERY=false npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --config electron-builder.yml --win --x64"
   },
   "dependencies": {
     "@freeborn-labs/field": "https://github.com/freeborn-labs/field/releases/download/v0.23.0/freeborn-labs-field-0.23.0.tgz",
@@ -24,6 +29,7 @@
     "@types/node": "^22.0.0",
     "@types/qrcode": "^1.5.6",
     "electron": "^45.8.3",
+    "electron-builder": "^26.18.0",
     "svelte": "^5.0.0",
     "svelte-check": "^4.1.0",
     "typescript": "^5.7.0",

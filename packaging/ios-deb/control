@@ -1,8 +1,8 @@
 Package: dev.freeborn.mesh
-Name: Freeborn Mesh (Planned Stub)
-Version: 0.1.0-planned
-Architecture: iphoneos-arm64
-Description: PLANNED / NOT YET BUILT — Debian control template for jailbroken iOS experiments. Ordinary iOS builds must use NetworkExtension (NEPacketTunnelProvider).
+Name: Freeborn Mesh Daemon
+Version: {{VERSION}}
+Architecture: {{ARCH}}
+Description: Opt-in jailbroken iOS LaunchDaemon for Freeborn Mesh (canonical template lives in DEBIAN/control).
 Maintainer: Freeborn Labs <security@freeborn.dev>
 Author: Freeborn Labs
 Section: Networking

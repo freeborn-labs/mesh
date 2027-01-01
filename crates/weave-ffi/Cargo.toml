@@ -1,0 +1,23 @@
+[package]
+name = "weave-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "weave_ffi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+blake3.workspace = true
+chacha20poly1305 = "0.10"
+getrandom = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+weave-crypto.workspace = true
+weave-proto.workspace = true
+weave-transport.workspace = true
+weave-tun.workspace = true
+zeroize.workspace = true

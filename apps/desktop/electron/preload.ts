@@ -9,7 +9,8 @@ import type {
   SendPayload,
   StatusReport,
   StorageModeStatus,
-  StoredMessage
+  StoredMessage,
+  UpdateCheckResult
 } from './types';
 
 const api: MeshBridgeAPI = {
@@ -44,7 +45,9 @@ const api: MeshBridgeAPI = {
   setSocketPath: (socketPath: string): Promise<IpcResult<AppConfig>> =>
     ipcRenderer.invoke('mesh:set-socket-path', socketPath),
   setDefaultMode: (mode: 'gui' | 'cli'): Promise<IpcResult<AppConfig>> =>
-    ipcRenderer.invoke('mesh:set-default-mode', mode)
+    ipcRenderer.invoke('mesh:set-default-mode', mode),
+  checkForUpdates: (): Promise<IpcResult<UpdateCheckResult>> =>
+    ipcRenderer.invoke('mesh:check-for-updates')
 };
 
 contextBridge.exposeInMainWorld('mesh', api);
