@@ -2,7 +2,7 @@
 
 Early development. This repository is not usable as a product and has no production service.
 
-The Rust workspace separates reusable `weave-*` protocol crates from `mesh-*` product crates. Current code includes binary frame parsing, Noise IK/XX handshakes, hybrid-only TLS 1.3 over QUIC and TCP, authenticated daemon sessions, a TUN packet path, an in-memory relay, and local Unix-socket IPC. Automatic addressing and local certificate generation are available. Production certificate distribution and deployment remain manual.
+The Rust workspace separates reusable `weave-*` protocol crates from `mesh-*` product crates. Current code includes binary frame parsing, Noise IK/XX handshakes, hybrid-only TLS 1.3 over QUIC and TCP, authenticated daemon sessions, a TUN packet path, an in-memory relay, local Unix-socket IPC, zero-config local identity/TLS bootstrapping, opt-in LAN discovery, 3-mode local message storage (encrypted by default), and an Electron + Svelte 5 desktop app. Production certificate distribution and deployment remain manual.
 
 ## Workspace
 
@@ -11,8 +11,32 @@ The Rust workspace separates reusable `weave-*` protocol crates from `mesh-*` pr
 - `weave-transport`: QUIC primary and TLS 1.3 TCP fallback.
 - `weave-tun`: Linux TUN device and encrypted packet routing.
 - `weave-relay`: RAM-only ephemeral-slot forwarding.
-- `mesh-daemon`: local Unix-socket service.
+- `mesh-ipc`: shared local Unix-socket IPC protocol types and client.
+- `mesh-daemon`: local Unix-socket service (`freeborn-meshd`) with automatic identity/TLS setup, LAN discovery, and local message storage.
 - `mesh-cli`: `freeborn-mesh` client for the daemon.
+
+## Desktop App (`apps/desktop`)
+
+An Electron + Svelte 5 + TypeScript desktop client consuming `@freeborn-labs/field`, self-hosted Nordic typography (`Schibsted Grotesk`, `Commit Mono`, `Newsreader`), and local IPC over the Unix socket (auto-starting and stopping `freeborn-meshd` if not already running).
+
+```sh
+cd apps/desktop
+npm install
+npm run typecheck
+npm run build
+```
+
+Views: **Overview**, **Peers** (multi-format pairing for PAKE codes, `freeborn://pair/...` invite links, Bech32m `fb1...`, and 64-hex IDs, real QR code share modal, inline petname rename, opt-in Nearby on LAN), **Messages** (two-pane viewport-locked chat, grouped `ChatBubble` runs, `Keep / 10s / 1m / 1h / 24h` disappearing timer, Ad-hoc Send, floating Transport Overrides popover), **Relay** (segmented `Direct P2P | Relay Mode` control), and **Settings & Diagnostics** (theme/shape presets, socket config, Message Storage mode).
+
+## Zero-Config Direct P2P, Message Storage & LAN Discovery
+
+- **Automatic identity & TLS (`freeborn-meshd`):** On first launch, creates `identity.seed` (`0600`, `getrandom`, symlink-checked, `Zeroizing`) and self-signed pure-Rust `rcgen` TLS credentials (`tls.crt` / `tls.key`, `0600` key) in `<state_dir>`, exposing the listening endpoint and SHA-256 certificate fingerprint in `status` and LAN beacons. Direct/local listeners allow unprivileged and ephemeral ports (`0`, `443`, `>= 1024`) while preserving fail-closed relay enforcement.
+- **3-mode local message storage (`encrypted` default):**
+  - `encrypted`: `XChaCha20Poly1305` records in `<state_dir>/messages.enc` (`0600`, atomic writes) using a BLAKE3-keyed subkey derived from `identity.seed` (`freeborn/mesh/message-store/v1`), fresh 192-bit CSPRNG nonces, and monotonically verified `seq` AAD.
+  - `ram_only`: bounded in-memory ring buffer (200 messages/peer), zero disk writes, wiped on daemon exit.
+  - `unencrypted`: plaintext JSONL in `<state_dir>/messages.jsonl` (`0600`, symlink-checked).
+  - Supports optional disappearing message TTLs (`ttl_secs`), purged from memory and disk on initialization and reads.
+- **Opt-in LAN discovery:** Disabled by default. When enabled, uses bounded UDP multicast (`239.255.77.83:44339`, max 64 nearby peers, 15s TTL) validating private/local source IPs and allowed ports.
 
 ## Local authenticated peer proof
 
@@ -76,9 +100,12 @@ cargo fmt --all -- --check
 cargo check --workspace
 cargo test --workspace
 cargo clippy --workspace -- -D warnings
+python3 pr_ready.py --ci --markdown
 ```
 
-See [RESULT.md](RESULT.md) for observed checks and remaining integration gaps. The standalone desktop prototype is under `apps/mesh-gui` and is not part of the seven-crate workspace.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the workspace architecture and [RESULT.md](RESULT.md) for observed checks and remaining integration gaps. New PRs use [.github/pull_request_template.md](.github/pull_request_template.md); `pr_ready.py` reports PR diff size (`< 1,000` changed lines ideal, excluding lockfiles) via `--size-only` and `--markdown`.
+
+`apps/desktop` is the active Electron + Svelte 5 desktop app; `apps/mesh-gui` is the earlier standalone desktop prototype (neither is part of the eight-crate Rust workspace).
 
 ## Contributing and security
 
