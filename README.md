@@ -33,7 +33,7 @@ Views: **Overview**, **Peers** (pairing via `freeborn://pair/...` invite links, 
 - **Automatic identity & TLS (`freeborn-meshd`):** On first launch, creates `identity.seed` (`0600`, `getrandom`, symlink-checked, `Zeroizing`) and self-signed pure-Rust `rcgen` TLS credentials (`tls.crt` / `tls.key`, `0600` key) in `<state_dir>`, exposing the listening endpoint and SHA-256 certificate fingerprint in `status` and LAN beacons. Direct/local listeners allow unprivileged and ephemeral ports (`0`, `443`, `>= 1024`) while preserving fail-closed relay enforcement.
 - **3-mode local message storage (`encrypted` default):**
   - `encrypted`: `XChaCha20Poly1305` records in `<state_dir>/messages.enc` (`0600`, atomic writes) using a BLAKE3-keyed subkey derived from `identity.seed` (`freeborn/mesh/message-store/v1`), fresh 192-bit CSPRNG nonces, and monotonically verified `seq` AAD.
-  - `ram_only`: bounded in-memory ring buffer (200 messages/peer), zero disk writes, not persisted and discarded on daemon exit (not explicitly zeroized in memory).
+  - `ram_only`: bounded in-memory ring buffer (200 messages/peer), zero disk writes, message text stored in `Zeroizing<String>` and zeroized on eviction, clear, TTL purge, mode transition, and exit.
   - `unencrypted`: plaintext JSONL in `<state_dir>/messages.jsonl` (`0600`, symlink-checked).
   - Supports optional disappearing message TTLs (`ttl_secs`), purged from memory and disk on initialization and reads.
 - **Opt-in LAN discovery:** Disabled by default. When enabled, uses bounded UDP multicast (`239.255.77.83:44339`, max 64 nearby peers, 15s TTL) validating private/local source IPs and allowed ports.

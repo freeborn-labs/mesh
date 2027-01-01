@@ -23,6 +23,7 @@
     generatePakeCode,
     parsePairingInput
   } from './pairing';
+  import { loadPetnames, savePetnames } from './petnames';
 
   interface Props {
     status: StatusReport | null;
@@ -43,19 +44,6 @@
     onNotify,
     onSendToPeer
   }: Props = $props();
-
-  const PETNAME_KEY = 'freeborn-mesh-petnames';
-
-  function loadPetnames(): Record<string, string> {
-    if (typeof localStorage === 'undefined') return {};
-    try {
-      const raw = localStorage.getItem(PETNAME_KEY);
-      if (raw) return JSON.parse(raw) as Record<string, string>;
-    } catch {
-      // ignore storage errors
-    }
-    return {};
-  }
 
   let rawInput = $state('');
   let submitting = $state(false);
@@ -131,11 +119,7 @@
   let copiedShare = $state<'pake' | 'invite' | 'hex' | null>(null);
 
   $effect(() => {
-    try {
-      localStorage.setItem(PETNAME_KEY, JSON.stringify(petnames));
-    } catch {
-      // ignore
-    }
+    savePetnames(petnames);
   });
 
   $effect(() => {
