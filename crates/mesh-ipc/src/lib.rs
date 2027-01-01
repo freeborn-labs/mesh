@@ -9,6 +9,7 @@ use thiserror::Error;
 pub const SOCKET_ENV: &str = "FREEBORN_MESH_SOCKET";
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/freeborn-meshd.sock";
 pub const MAX_REQUEST_BYTES: usize = 65_536;
+pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -214,7 +215,7 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> PathBuf {
 pub enum IpcError {
     #[error("IPC request exceeds maximum size of {MAX_REQUEST_BYTES} bytes")]
     RequestTooLarge,
-    #[error("IPC response exceeds maximum size")]
+    #[error("IPC response exceeds maximum size of {MAX_RESPONSE_BYTES} bytes")]
     ResponseTooLarge,
     #[error("IPC request timed out")]
     Timeout,
@@ -294,7 +295,7 @@ impl MeshClient {
                 let pos = available.iter().position(|&b| b == b'\n');
                 let take = pos.map_or(available.len(), |idx| idx + 1);
                 total = total.saturating_add(take);
-                if total > MAX_REQUEST_BYTES * 4 {
+                if total > MAX_RESPONSE_BYTES {
                     return Err(IpcError::ResponseTooLarge);
                 }
                 line.extend_from_slice(&available[..take]);
@@ -402,5 +403,35 @@ mod tests {
     fn resolve_socket_path_prefers_explicit_then_default() {
         let explicit = Path::new("/tmp/custom-explicit.sock");
         assert_eq!(resolve_socket_path(Some(explicit)), explicit);
+    }
+
+    #[test]
+    fn max_response_bytes_accommodates_200_max_size_messages() {
+        let peer_id = "ab".repeat(32);
+        let text = "x".repeat(1_800);
+        let batch: Vec<StoredMessage> = (0..200_u64)
+            .map(|id| StoredMessage {
+                id,
+                peer_id: peer_id.clone(),
+                direction: "out".into(),
+                text: text.clone(),
+                timestamp_ms: 1_700_000_000_000 + id,
+                transport: "direct".into(),
+                expires_at_ms: Some(1_700_000_060_000 + id),
+            })
+            .collect();
+        let response = Response {
+            ok: true,
+            message: serde_json::to_string(&batch).unwrap(),
+        };
+        let mut encoded = serde_json::to_vec(&response).unwrap();
+        encoded.push(b'\n');
+        assert!(encoded.len() > MAX_REQUEST_BYTES * 4);
+        assert!(
+            encoded.len() <= MAX_RESPONSE_BYTES,
+            "encoded batch length {} exceeds MAX_RESPONSE_BYTES {}",
+            encoded.len(),
+            MAX_RESPONSE_BYTES
+        );
     }
 }

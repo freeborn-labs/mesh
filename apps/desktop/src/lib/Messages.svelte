@@ -22,6 +22,7 @@
     StoredMessage
   } from '../../electron/types';
   import { formatShortPeerId, parsePairingInput } from './pairing';
+  import { getPetname, setPetname } from './petnames';
 
   interface Props {
     status: StatusReport | null;
@@ -49,36 +50,16 @@
     onOpenStorageSettings
   }: Props = $props();
 
-  const PETNAME_KEY = 'freeborn-mesh-petnames';
-
   let petnameVersion = $state(0);
 
   function getCustomPetname(peerId: string): string | null {
     void petnameVersion;
-    if (typeof localStorage === 'undefined') return null;
-    try {
-      const map = JSON.parse(localStorage.getItem(PETNAME_KEY) || '{}') as Record<string, string>;
-      return map[peerId]?.trim() || null;
-    } catch {
-      return null;
-    }
+    return getPetname(peerId);
   }
 
   function savePetname(peerId: string, value: string) {
-    if (typeof localStorage === 'undefined') return;
-    try {
-      const map = JSON.parse(localStorage.getItem(PETNAME_KEY) || '{}') as Record<string, string>;
-      const cleaned = value.trim();
-      if (cleaned) {
-        map[peerId] = cleaned;
-      } else {
-        delete map[peerId];
-      }
-      localStorage.setItem(PETNAME_KEY, JSON.stringify(map));
-      petnameVersion += 1;
-    } catch {
-      // Ignore storage errors
-    }
+    setPetname(peerId, value);
+    petnameVersion += 1;
   }
 
   function hasPetname(peerId: string): boolean {
@@ -111,6 +92,22 @@
   let ttlSecs = $state<number>(0);
   let nowTick = $state(Date.now());
   let feedEl = $state<HTMLDivElement>();
+  let composerEl = $state<HTMLTextAreaElement>();
+
+  const COMPOSER_MAX_HEIGHT = 140;
+
+  function resizeComposer() {
+    if (!composerEl) return;
+    composerEl.style.height = 'auto';
+    const nextHeight = Math.min(composerEl.scrollHeight, COMPOSER_MAX_HEIGHT);
+    composerEl.style.height = `${nextHeight}px`;
+    composerEl.style.overflowY = composerEl.scrollHeight > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden';
+  }
+
+  $effect(() => {
+    void message;
+    resizeComposer();
+  });
 
   function badgeForMessage(msg: StoredMessage): string {
     if (!msg.expires_at_ms) return msg.transport;
@@ -828,6 +825,7 @@
 
     <footer class="composer">
       <textarea
+        bind:this={composerEl}
         class="ui-textarea composer-input"
         rows="1"
         placeholder="Write a message..."
@@ -835,6 +833,7 @@
         disabled={sending || daemonOffline || (!adhocMode && !activePeerValid)}
         oninput={() => {
           if (formError) formError = null;
+          resizeComposer();
         }}
         onkeydown={handleComposerKeydown}
       ></textarea>
@@ -1501,6 +1500,7 @@
     flex: 1 1 auto;
     min-height: 38px;
     max-height: 140px;
+    overflow-y: hidden;
     resize: none;
     padding: 9px 14px;
   }
