@@ -26,14 +26,14 @@ npm run typecheck
 npm run build
 ```
 
-Views: **Overview**, **Peers** (multi-format pairing for PAKE codes, `freeborn://pair/...` invite links, Bech32m `fb1...`, and 64-hex IDs, real QR code share modal, inline petname rename, opt-in Nearby on LAN), **Messages** (two-pane viewport-locked chat, grouped `ChatBubble` runs, `Keep / 10s / 1m / 1h / 24h` disappearing timer, Ad-hoc Send, floating Transport Overrides popover), **Relay** (segmented `Direct P2P | Relay Mode` control), and **Settings & Diagnostics** (theme/shape presets, socket config, Message Storage mode).
+Views: **Overview**, **Peers** (pairing via `freeborn://pair/...` invite links, Bech32m `fb1...`, and 64-hex IDs; PAKE code input recognition only, not yet enabled on the daemon; real QR code share modal, inline petname rename, opt-in Nearby on LAN), **Messages** (two-pane viewport-locked chat, grouped `ChatBubble` runs, `Keep / 10s / 1m / 1h / 24h` disappearing timer, Ad-hoc Send, floating Transport Overrides popover), **Relay** (segmented `Direct P2P | Relay Mode` control), and **Settings & Diagnostics** (theme/shape presets, socket config, Message Storage mode).
 
 ## Zero-Config Direct P2P, Message Storage & LAN Discovery
 
 - **Automatic identity & TLS (`freeborn-meshd`):** On first launch, creates `identity.seed` (`0600`, `getrandom`, symlink-checked, `Zeroizing`) and self-signed pure-Rust `rcgen` TLS credentials (`tls.crt` / `tls.key`, `0600` key) in `<state_dir>`, exposing the listening endpoint and SHA-256 certificate fingerprint in `status` and LAN beacons. Direct/local listeners allow unprivileged and ephemeral ports (`0`, `443`, `>= 1024`) while preserving fail-closed relay enforcement.
 - **3-mode local message storage (`encrypted` default):**
   - `encrypted`: `XChaCha20Poly1305` records in `<state_dir>/messages.enc` (`0600`, atomic writes) using a BLAKE3-keyed subkey derived from `identity.seed` (`freeborn/mesh/message-store/v1`), fresh 192-bit CSPRNG nonces, and monotonically verified `seq` AAD.
-  - `ram_only`: bounded in-memory ring buffer (200 messages/peer), zero disk writes, wiped on daemon exit.
+  - `ram_only`: bounded in-memory ring buffer (200 messages/peer), zero disk writes, not persisted and discarded on daemon exit (not explicitly zeroized in memory).
   - `unencrypted`: plaintext JSONL in `<state_dir>/messages.jsonl` (`0600`, symlink-checked).
   - Supports optional disappearing message TTLs (`ttl_secs`), purged from memory and disk on initialization and reads.
 - **Opt-in LAN discovery:** Disabled by default. When enabled, uses bounded UDP multicast (`239.255.77.83:44339`, max 64 nearby peers, 15s TTL) validating private/local source IPs and allowed ports.
