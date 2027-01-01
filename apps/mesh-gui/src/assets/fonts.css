@@ -1,0 +1,97 @@
+/* Self-hosted Nordic Precision typography (SIL OFL 1.1) — zero external network calls */
+
+@font-face {
+  font-family: 'Schibsted Grotesk';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400 900;
+  src: url('./fonts/schibsted-grotesk-latin-wght-normal.woff2') format('woff2-variations');
+}
+
+@font-face {
+  font-family: 'Schibsted Grotesk';
+  font-style: italic;
+  font-display: swap;
+  font-weight: 400 900;
+  src: url('./fonts/schibsted-grotesk-latin-wght-italic.woff2') format('woff2-variations');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url('./fonts/commit-mono-latin-400-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-style: italic;
+  font-display: swap;
+  font-weight: 400;
+  src: url('./fonts/commit-mono-latin-400-italic.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 500;
+  src: url('./fonts/commit-mono-latin-500-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-style: italic;
+  font-display: swap;
+  font-weight: 500;
+  src: url('./fonts/commit-mono-latin-500-italic.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 600;
+  src: url('./fonts/commit-mono-latin-600-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-style: italic;
+  font-display: swap;
+  font-weight: 600;
+  src: url('./fonts/commit-mono-latin-600-italic.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 700;
+  src: url('./fonts/commit-mono-latin-700-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-style: italic;
+  font-display: swap;
+  font-weight: 700;
+  src: url('./fonts/commit-mono-latin-700-italic.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Newsreader';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url('./fonts/newsreader-latin-wght-normal.woff2') format('woff2-variations');
+}
+
+@font-face {
+  font-family: 'Newsreader';
+  font-style: italic;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url('./fonts/newsreader-latin-wght-italic.woff2') format('woff2-variations');
+}

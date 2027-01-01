@@ -42,7 +42,11 @@ RELEASE_ARCHIVE_SUFFIXES = (
     ".deb",
     ".AppImage",
     ".dmg",
+    ".msi",
     ".exe",
+    ".apk",
+    ".aab",
+    ".ipa",
     ".blockmap",
 )
 
@@ -136,6 +140,63 @@ def _package_linux(
         )
         emitted[target_id] = archive_path
         print(f"[packaged] {archive_path}")
+
+    return emitted
+
+
+def _package_tauri(
+    manifest: dict[str, Any],
+    out_dir: Path,
+    strict: bool,
+) -> dict[str, Path]:
+    spec = manifest["targets"].get("tauri", {})
+    tauri_dir = REPO_ROOT / str(spec.get("tauri_dir", "apps/mesh-gui/src-tauri"))
+    target_root = tauri_dir / "target"
+    extensions = tuple(
+        spec.get(
+            "artifact_extensions",
+            (".dmg", ".AppImage", ".deb", ".msi", ".exe", ".apk", ".aab", ".ipa"),
+        )
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    emitted: dict[str, Path] = {}
+    found: list[Path] = []
+
+    if target_root.is_dir():
+        for bundle_dir in sorted(p for p in target_root.rglob("bundle") if p.is_dir()):
+            for path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
+                if any(path.name.endswith(ext) for ext in extensions):
+                    found.append(path)
+
+    seen_names: set[str] = set()
+    for src in found:
+        dest_name = src.name
+        if dest_name in seen_names:
+            # Disambiguate rare duplicate filenames across target triples.
+            try:
+                rel_parts = src.relative_to(target_root).parts
+                prefix = rel_parts[0] if len(rel_parts) > 1 else src.parent.name
+            except ValueError:
+                prefix = src.parent.name
+            dest_name = f"{prefix}-{src.name}"
+        seen_names.add(dest_name)
+
+        dest = out_dir / dest_name
+        if src.resolve() != dest.resolve():
+            shutil.copy2(src, dest)
+        key = f"tauri-{dest_name}"
+        emitted[key] = dest
+        print(f"[collected] {dest}")
+
+    if not emitted:
+        msg = (
+            f"[tauri] no Tauri v2 bundle artifacts found under "
+            f"{target_root}/**/bundle/"
+        )
+        if strict:
+            raise FileNotFoundError(msg)
+        print(f"[warn] {msg}; skipping", file=sys.stderr)
 
     return emitted
 
@@ -418,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--target",
-        choices=("linux", "desktop", "android-root-zip", "ios-deb", "all"),
+        choices=("linux", "tauri", "desktop", "android-root-zip", "ios-deb", "all"),
         default=None,
         help="Release target group to package.",
     )
@@ -458,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not args.finalize and args.target is None:
-        parser.error("specify --target {linux,desktop,android-root-zip,ios-deb,all} or --finalize")
+        parser.error("specify --target {linux,tauri,desktop,android-root-zip,ios-deb,all} or --finalize")
 
     manifest = load_toml(args.manifest)
     version = _resolve_version(REPO_ROOT, args.version_override)
@@ -469,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
         emitted = _discover_dist_artifacts(args.out_dir)
     else:
         targets = (
-            ("linux", "desktop", "android-root-zip", "ios-deb")
+            ("linux", "tauri", "desktop", "android-root-zip", "ios-deb")
             if args.target == "all"
             else (args.target,)
         )
@@ -478,6 +539,8 @@ def main(argv: list[str] | None = None) -> int:
                 emitted.update(
                     _package_linux(manifest, version, args.out_dir, args.bin_dir, source_epoch, args.strict)
                 )
+            elif target == "tauri":
+                emitted.update(_package_tauri(manifest, args.out_dir, args.strict))
             elif target == "desktop":
                 emitted.update(
                     _package_desktop(manifest, version, args.out_dir, source_epoch, args.strict)

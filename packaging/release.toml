@@ -35,8 +35,25 @@ id = "linux-aarch64"
 arch = "aarch64"
 rust_target = "aarch64-unknown-linux-gnu"
 
+[targets.tauri]
+description = "Tauri v2 unified desktop & mobile GUI (Svelte 5 + @freeborn-labs/field)"
+app_dir = "apps/mesh-gui"
+tauri_dir = "apps/mesh-gui/src-tauri"
+bundle_glob = "apps/mesh-gui/src-tauri/target/**/bundle/**"
+artifact_extensions = [
+  ".dmg",
+  ".AppImage",
+  ".deb",
+  ".msi",
+  ".exe",
+  ".apk",
+  ".aab",
+  ".ipa",
+]
+
+# Deprecated: legacy Electron desktop target. Prefer [targets.tauri] for new releases.
 [targets.desktop]
-description = "Electron + Svelte 5 (@freeborn-labs/field) desktop GUI"
+description = "Legacy Electron + Svelte 5 (@freeborn-labs/field) desktop GUI (deprecated; use targets.tauri)"
 app_dir = "apps/desktop"
 artifacts_dir = "apps/desktop/release"
 fallback_dir = "apps/desktop/dist"
