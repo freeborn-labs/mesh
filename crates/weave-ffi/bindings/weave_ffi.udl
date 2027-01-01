@@ -1,0 +1,122 @@
+namespace weave_ffi {};
+
+enum StorageMode {
+    "Encrypted",
+    "RamOnly",
+    "Unencrypted",
+};
+
+[Error]
+enum WeaveFfiError {
+    "InvalidArgument",
+    "InvalidPeerId",
+    "PeerNotFound",
+    "RelayUnavailable",
+    "TunnelError",
+    "SocketProtectFailed",
+    "InsecureState",
+    "CryptoError",
+    "StorageError",
+    "IoError",
+    "InternalState",
+};
+
+dictionary LocalIdentity {
+    string peer_id;
+    string x25519_public_hex;
+    string state_dir;
+    StorageMode storage_mode;
+};
+
+dictionary PeerRecord {
+    string id;
+    string name;
+    u64 paired_at_ms;
+};
+
+dictionary MessageRecord {
+    u64 id;
+    string peer_id;
+    string body;
+    string direction;
+    u64 timestamp_ms;
+};
+
+dictionary EngineStatus {
+    string local_peer_id;
+    u32 paired_peer_count;
+    boolean relay_enabled;
+    boolean relay_configured;
+    boolean tunnel_active;
+    StorageMode storage_mode;
+    u8 worker_threads;
+    u64 estimated_memory_bytes;
+    u64 memory_ceiling_bytes;
+};
+
+[Enum]
+interface WeaveEvent {
+    PeerPaired(string peer_id, string name);
+    PeerRemoved(string peer_id);
+    MessageSent(string peer_id, u64 message_id);
+    RelayModeChanged(boolean enabled);
+    TunnelStateChanged(boolean active);
+};
+
+[Trait, WithForeign]
+interface WeaveEventListener {
+    void on_event(WeaveEvent event);
+};
+
+[Trait, WithForeign]
+interface SocketProtector {
+    [Throws=WeaveFfiError]
+    void protect_raw_fd(i32 fd);
+};
+
+interface WeaveEngine {
+    [Throws=WeaveFfiError, Name=init]
+    constructor(string state_dir, StorageMode storage_mode, SocketProtector? socket_protector);
+
+    [Throws=WeaveFfiError]
+    void set_event_listener(WeaveEventListener? listener);
+
+    [Throws=WeaveFfiError]
+    EngineStatus configure_relay(string? endpoint);
+
+    [Throws=WeaveFfiError]
+    LocalIdentity get_local_identity();
+
+    [Throws=WeaveFfiError]
+    sequence<PeerRecord> list_peers();
+
+    [Throws=WeaveFfiError]
+    PeerRecord pair_peer(string uri_or_code);
+
+    [Throws=WeaveFfiError]
+    PeerRecord rename_peer(string id, string name);
+
+    [Throws=WeaveFfiError]
+    void remove_peer(string id);
+
+    [Throws=WeaveFfiError]
+    sequence<MessageRecord> list_messages(string peer_id, u32 limit);
+
+    [Throws=WeaveFfiError]
+    MessageRecord send_message(string peer_id, string body);
+
+    [Throws=WeaveFfiError]
+    void clear_messages(string? peer_id);
+
+    [Throws=WeaveFfiError]
+    EngineStatus set_relay_mode(boolean enabled);
+
+    [Throws=WeaveFfiError]
+    EngineStatus get_status();
+
+    [Throws=WeaveFfiError]
+    EngineStatus start_tunnel(i32 tun_fd);
+
+    [Throws=WeaveFfiError]
+    EngineStatus stop_tunnel();
+};

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Deterministic packaging CLI for Freeborn Mesh (Stage 1).
+"""Deterministic release packaging CLI for Freeborn Mesh.
 
-Reads targets from ``packaging/release.toml`` and supports ``--list``,
-``--target <id>``, and ``--dry-run``. Leaves root CI scripts untouched.
+Uses Python 3.11+ stdlib only. Reads metadata and target layouts from
+``packaging/release.toml`` and reads the release version dynamically from
+root ``Cargo.toml`` (unless ``--version-override`` is passed).
 """
 
 from __future__ import annotations
 
 import argparse
-import os
+import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,151 +22,388 @@ if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 from build_utils import (  # noqa: E402
-    TomlUnavailableError,
-    build_deterministic_targz,
+    build_deterministic_deb,
+    build_deterministic_targz_bytes,
+    build_deterministic_zip,
+    epoch_to_iso8601,
     load_toml,
+    normalize_mode,
+    read_workspace_version,
+    render_template,
+    resolve_source_date_epoch,
+    sha256_file,
+    try_minisign,
     write_sha256sums,
 )
 
-PACKAGEABLE_STATUSES = {"implemented", "experimental"}
+RELEASE_ARCHIVE_SUFFIXES = (
+    ".tar.gz",
+    ".zip",
+    ".deb",
+    ".AppImage",
+    ".dmg",
+    ".exe",
+    ".blockmap",
+)
+
+IGNORED_DIST_NAMES = {
+    "SHA256SUMS.txt",
+    "SHA256SUMS.txt.minisig",
+    "latest.json",
+}
 
 
-def _resolve_source_epoch(manifest: dict[str, Any], cli_epoch: int | None) -> int:
-    if cli_epoch is not None:
-        return cli_epoch
-    env_epoch = os.environ.get("SOURCE_DATE_EPOCH")
-    if env_epoch is not None:
-        return int(env_epoch)
-    project = manifest.get("project", {})
-    return int(project.get("source_epoch", 0))
+def _resolve_version(repo_root: Path, override: str | None) -> str:
+    if override is not None and override.strip():
+        return override.strip().lstrip("v")
+    return read_workspace_version(repo_root)
 
 
-def _list_targets(manifest: dict[str, Any]) -> int:
-    targets: dict[str, Any] = manifest.get("targets", {})
-    if not targets:
-        print("No targets defined in manifest.")
-        return 0
-
-    project = manifest.get("project", {})
-    print(
-        f"{project.get('name', 'freeborn-mesh')} "
-        f"v{project.get('version', '0.0.0')} "
-        f"({project.get('license', 'unknown')})"
-    )
-    print()
-    print(f"{'TARGET':<22} {'STATUS':<14} {'FORMAT':<12} {'DESCRIPTION'}")
-    print(f"{'-' * 22} {'-' * 14} {'-' * 12} {'-' * 40}")
-    for target_id, spec in targets.items():
-        status = str(spec.get("status", "unknown"))
-        fmt = str(spec.get("format", "-"))
-        desc = str(spec.get("description", ""))
-        print(f"{target_id:<22} {status:<14} {fmt:<12} {desc}")
-    return 0
-
-
-def _collect_entries(
-    target_id: str,
-    spec: dict[str, Any],
+def _find_binary(
     repo_root: Path,
+    rust_target: str | None,
+    binary_name: str,
     bin_dir: Path | None,
-) -> tuple[list[tuple[Path, str]], list[str]]:
-    entries: list[tuple[Path, str]] = []
-    missing: list[str] = []
+) -> Path | None:
+    if bin_dir is not None:
+        candidate = bin_dir / binary_name
+        if candidate.is_file():
+            return candidate
+        return None
 
-    for binary in spec.get("binaries", []):
-        if bin_dir is not None:
-            src = bin_dir / binary
-        else:
-            rust_target = spec.get("rust_target")
-            if rust_target:
-                src = repo_root / "target" / rust_target / "release" / binary
-            else:
-                src = repo_root / "target" / "release" / binary
-        arcname = f"{target_id}/bin/{binary}"
-        if src.is_file():
-            entries.append((src, arcname))
-        else:
-            missing.append(str(src))
-
-    for rel_path in spec.get("extra_files", []):
-        src = repo_root / rel_path
-        arcname = f"{target_id}/{Path(rel_path).name}"
-        if src.is_file():
-            entries.append((src, arcname))
-        else:
-            missing.append(str(src))
-
-    return entries, missing
+    candidates: list[Path] = []
+    if rust_target:
+        candidates.append(repo_root / "target" / rust_target / "release" / binary_name)
+    candidates.append(repo_root / "target" / "release" / binary_name)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
-def _package_target(
+def _package_linux(
     manifest: dict[str, Any],
-    target_id: str,
+    version: str,
     out_dir: Path,
     bin_dir: Path | None,
-    dry_run: bool,
     source_epoch: int,
-) -> int:
-    targets: dict[str, Any] = manifest.get("targets", {})
-    if target_id not in targets:
-        print(
-            f"error: unknown target '{target_id}'. Run with --list to see available targets.",
-            file=sys.stderr,
-        )
-        return 2
+    strict: bool,
+) -> dict[str, Path]:
+    app = manifest["app"]
+    slug = str(app.get("slug", "freeborn-mesh"))
+    spec = manifest["targets"]["linux"]
+    binaries: list[str] = list(spec.get("binaries", []))
+    extra_files: list[str] = list(spec.get("extra_files", []))
+    arches: list[dict[str, Any]] = list(spec.get("arches", []))
 
-    spec = targets[target_id]
-    status = str(spec.get("status", "unknown"))
-    fmt = str(spec.get("format", "tar.gz"))
-    project = manifest.get("project", {})
-    version = str(project.get("version", "0.1.0"))
-    name = str(project.get("name", "freeborn-mesh"))
+    emitted: dict[str, Path] = {}
+    for arch_spec in arches:
+        target_id = str(arch_spec["id"])
+        rust_target = str(arch_spec["rust_target"])
+        items: list[tuple[str, bytes, int]] = []
+        missing_bins: list[str] = []
 
-    entries, missing = _collect_entries(target_id, spec, REPO_ROOT, bin_dir)
-    archive_name = f"{name}-{version}-{target_id}.{fmt}"
-    archive_path = out_dir / archive_name
-    sums_path = out_dir / "SHA256SUMS"
+        for binary in binaries:
+            src = _find_binary(REPO_ROOT, rust_target, binary, bin_dir)
+            if src is not None:
+                items.append((f"{target_id}/bin/{binary}", src.read_bytes(), 0o755))
+            else:
+                missing_bins.append(binary)
 
-    if dry_run:
-        print(f"[dry-run] target={target_id} status={status} format={fmt}")
-        print(f"[dry-run] source_epoch={source_epoch}")
-        print(f"[dry-run] output={archive_path}")
-        print(f"[dry-run] checksums={sums_path}")
-        if status not in PACKAGEABLE_STATUSES:
-            print(
-                f"[dry-run] note: target '{target_id}' is '{status}' (not yet buildable)."
+        if missing_bins:
+            msg = (
+                f"[linux] {target_id}: missing compiled binaries {missing_bins} "
+                f"(expected under target/{rust_target}/release/)"
             )
-        for src, arcname in entries:
-            print(f"[dry-run]   include {src} -> {arcname}")
-        for miss in missing:
-            print(f"[dry-run]   missing {miss}")
-        return 0
+            if strict:
+                raise FileNotFoundError(msg)
+            print(f"[warn] {msg}; packaging service unit and docs only", file=sys.stderr)
 
-    if status not in PACKAGEABLE_STATUSES:
-        print(
-            f"error: target '{target_id}' has status '{status}' and cannot be packaged yet.",
-            file=sys.stderr,
+        for rel_path in extra_files:
+            src = REPO_ROOT / rel_path
+            if src.is_file():
+                items.append(
+                    (f"{target_id}/{src.name}", src.read_bytes(), normalize_mode(src))
+                )
+            elif strict:
+                raise FileNotFoundError(f"[linux] missing extra file: {src}")
+
+        archive_name = f"{slug}-{version}-{target_id}.tar.gz"
+        archive_path = out_dir / archive_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        archive_path.write_bytes(
+            build_deterministic_targz_bytes(items, mtime=source_epoch)
         )
-        return 2
+        emitted[target_id] = archive_path
+        print(f"[packaged] {archive_path}")
 
-    if fmt != "tar.gz":
-        print(
-            f"error: format '{fmt}' for target '{target_id}' is not automated by package.py yet.",
-            file=sys.stderr,
+    return emitted
+
+
+def _package_desktop(
+    manifest: dict[str, Any],
+    version: str,
+    out_dir: Path,
+    source_epoch: int,
+    strict: bool,
+) -> dict[str, Path]:
+    app = manifest["app"]
+    slug = str(app.get("slug", "freeborn-mesh"))
+    spec = manifest["targets"]["desktop"]
+    release_dir = REPO_ROOT / str(spec.get("artifacts_dir", "apps/desktop/release"))
+    fallback_dir = REPO_ROOT / str(spec.get("fallback_dir", "apps/desktop/dist"))
+    extensions = tuple(spec.get("artifact_extensions", RELEASE_ARCHIVE_SUFFIXES))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    emitted: dict[str, Path] = {}
+
+    if release_dir.is_dir():
+        found = sorted(
+            p
+            for p in release_dir.iterdir()
+            if p.is_file() and any(p.name.endswith(ext) for ext in extensions)
         )
-        return 2
+        for src in found:
+            dest = out_dir / src.name
+            if src.resolve() != dest.resolve():
+                shutil.copy2(src, dest)
+            key = f"desktop-{src.name}"
+            emitted[key] = dest
+            print(f"[collected] {dest}")
+        if emitted:
+            return emitted
 
-    if missing:
-        print("error: missing required build artifacts:", file=sys.stderr)
-        for miss in missing:
-            print(f"  - {miss}", file=sys.stderr)
-        return 1
+    if strict:
+        raise FileNotFoundError(
+            f"[desktop] no installer artifacts found in {release_dir}"
+        )
 
-    build_deterministic_targz(archive_path, entries, mtime=source_epoch)
-    write_sha256sums(sums_path, [archive_path], base_dir=out_dir)
-    print(f"packaged: {archive_path}")
-    print(f"checksums: {sums_path}")
-    return 0
+    if fallback_dir.is_dir():
+        items: list[tuple[str, bytes, int]] = []
+        for path in sorted(p for p in fallback_dir.rglob("*") if p.is_file()):
+            rel = path.relative_to(fallback_dir).as_posix()
+            items.append((f"desktop-dist/{rel}", path.read_bytes(), normalize_mode(path)))
+        if items:
+            archive_path = out_dir / f"{slug}-{version}-desktop-dist.tar.gz"
+            archive_path.write_bytes(
+                build_deterministic_targz_bytes(items, mtime=source_epoch)
+            )
+            emitted["desktop-dist"] = archive_path
+            print(
+                f"[warn] [desktop] {release_dir} not found; packaged fallback from {fallback_dir}",
+                file=sys.stderr,
+            )
+            print(f"[packaged] {archive_path}")
+            return emitted
+
+    print(
+        f"[warn] [desktop] neither {release_dir} nor {fallback_dir} contains artifacts; skipping",
+        file=sys.stderr,
+    )
+    return emitted
+
+
+def _package_android_root_zip(
+    manifest: dict[str, Any],
+    version: str,
+    out_dir: Path,
+    bin_dir: Path | None,
+    source_epoch: int,
+    strict: bool,
+) -> dict[str, Path]:
+    app = manifest["app"]
+    slug = str(app.get("slug", "freeborn-mesh"))
+    spec = manifest["targets"]["android_root_zip"]
+    arch = str(spec.get("arch", "arm64-v8a"))
+    rust_target = str(spec.get("rust_target", "aarch64-linux-android"))
+    template_dir = REPO_ROOT / str(spec.get("template_dir", "packaging/android-root-zip"))
+    binaries: list[str] = list(spec.get("binaries", ["freeborn-meshd"]))
+
+    if not template_dir.is_dir():
+        raise FileNotFoundError(f"[android-root-zip] missing template dir: {template_dir}")
+
+    replacements = {
+        "VERSION": version,
+        "ARCH": arch,
+        "APP_NAME": str(app.get("name", "Freeborn Mesh")),
+        "APP_ID": str(app.get("id", "dev.freeborn.mesh")),
+    }
+    items: list[tuple[str, bytes, int]] = []
+
+    for path in sorted(p for p in template_dir.rglob("*") if p.is_file()):
+        rel = path.relative_to(template_dir).as_posix()
+        raw = path.read_bytes()
+        try:
+            rendered = render_template(raw.decode("utf-8"), replacements).encode("utf-8")
+        except UnicodeDecodeError:
+            rendered = raw
+        mode = 0o755 if rel.endswith(".sh") else normalize_mode(path)
+        items.append((rel, rendered, mode))
+
+    for binary in binaries:
+        src = _find_binary(REPO_ROOT, rust_target, binary, bin_dir)
+        if src is not None:
+            items.append((f"system/bin/{binary}", src.read_bytes(), 0o755))
+        else:
+            msg = (
+                f"[android-root-zip] missing binary {binary} "
+                f"(expected under target/{rust_target}/release/)"
+            )
+            if strict:
+                raise FileNotFoundError(msg)
+            print(f"[warn] {msg}; packaging module template only", file=sys.stderr)
+
+    archive_path = out_dir / f"{slug}-{version}-android-root-{arch}.zip"
+    build_deterministic_zip(archive_path, items, mtime=source_epoch)
+    print(f"[packaged] {archive_path}")
+    return {"android-root-zip": archive_path}
+
+
+def _package_ios_deb(
+    manifest: dict[str, Any],
+    version: str,
+    out_dir: Path,
+    bin_dir: Path | None,
+    source_epoch: int,
+    strict: bool,
+) -> dict[str, Path]:
+    app = manifest["app"]
+    slug = str(app.get("slug", "freeborn-mesh"))
+    spec = manifest["targets"]["ios_deb"]
+    rust_target = str(spec.get("rust_target", "aarch64-apple-ios"))
+    template_dir = REPO_ROOT / str(spec.get("template_dir", "packaging/ios-deb"))
+    binaries: list[str] = list(spec.get("binaries", ["freeborn-meshd"]))
+    arches: list[dict[str, Any]] = list(spec.get("arches", []))
+
+    if not template_dir.is_dir():
+        raise FileNotFoundError(f"[ios-deb] missing template dir: {template_dir}")
+
+    emitted: dict[str, Path] = {}
+    for arch_spec in arches:
+        target_id = str(arch_spec["id"])
+        arch = str(arch_spec["arch"])
+        prefix = str(arch_spec.get("prefix", ""))
+        prefix_clean = prefix.strip("/")
+        replacements = {
+            "VERSION": version,
+            "ARCH": arch,
+            "PREFIX": prefix,
+            "APP_NAME": str(app.get("name", "Freeborn Mesh")),
+            "APP_ID": str(app.get("id", "dev.freeborn.mesh")),
+        }
+
+        control_items: list[tuple[str, bytes, int]] = []
+        data_items: list[tuple[str, bytes, int]] = []
+
+        for path in sorted(p for p in template_dir.rglob("*") if p.is_file()):
+            rel = path.relative_to(template_dir).as_posix()
+            raw = path.read_bytes()
+            try:
+                rendered = render_template(raw.decode("utf-8"), replacements).encode("utf-8")
+            except UnicodeDecodeError:
+                rendered = raw
+
+            if rel.startswith("DEBIAN/"):
+                name = rel.split("/", 1)[1]
+                mode = 0o755 if name in {"postinst", "prerm", "preinst", "postrm"} else 0o644
+                control_items.append((name, rendered, mode))
+            elif rel == "control":
+                control_items.append(("control", rendered, 0o644))
+            elif rel.startswith("LaunchDaemons/"):
+                arc_prefix = f"{prefix_clean}/" if prefix_clean else ""
+                data_items.append((f"{arc_prefix}Library/{rel}", rendered, 0o644))
+            else:
+                arc_prefix = f"{prefix_clean}/" if prefix_clean else ""
+                data_items.append(
+                    (f"{arc_prefix}usr/share/freeborn-mesh/{rel}", rendered, normalize_mode(path))
+                )
+
+        for binary in binaries:
+            src = _find_binary(REPO_ROOT, rust_target, binary, bin_dir)
+            if src is not None:
+                arc_prefix = f"{prefix_clean}/" if prefix_clean else ""
+                data_items.append(
+                    (f"{arc_prefix}usr/bin/{binary}", src.read_bytes(), 0o755)
+                )
+            else:
+                msg = (
+                    f"[ios-deb] {arch}: missing binary {binary} "
+                    f"(expected under target/{rust_target}/release/)"
+                )
+                if strict:
+                    raise FileNotFoundError(msg)
+                print(f"[warn] {msg}; packaging control/template layout only", file=sys.stderr)
+
+        archive_path = out_dir / f"{slug}-{version}-{arch}.deb"
+        build_deterministic_deb(
+            archive_path,
+            control_items=control_items,
+            data_items=data_items,
+            mtime=source_epoch,
+        )
+        emitted[target_id] = archive_path
+        print(f"[packaged] {archive_path}")
+
+    return emitted
+
+
+def _discover_dist_artifacts(out_dir: Path) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    if not out_dir.is_dir():
+        return found
+    for path in sorted(p for p in out_dir.iterdir() if p.is_file()):
+        if path.name in IGNORED_DIST_NAMES or path.name.endswith(".minisig"):
+            continue
+        if any(path.name.endswith(suffix) for suffix in RELEASE_ARCHIVE_SUFFIXES):
+            found[path.stem] = path
+    return found
+
+
+def _write_release_manifests(
+    manifest: dict[str, Any],
+    version: str,
+    out_dir: Path,
+    emitted: dict[str, Path],
+    source_epoch: int,
+) -> None:
+    app = manifest["app"]
+    downloads_base = str(app["downloads_base_url"]).rstrip("/")
+    repository = str(app.get("repository", "https://github.com/freeborn-labs/mesh")).rstrip("/")
+    tag = f"v{version}"
+    version_base_url = f"{downloads_base}/{tag}"
+
+    artifact_paths = sorted(emitted.values(), key=lambda p: p.name)
+    sums_path = out_dir / "SHA256SUMS.txt"
+    write_sha256sums(sums_path, artifact_paths, base_dir=out_dir)
+    print(f"[checksums] {sums_path}")
+
+    sig_path = try_minisign(sums_path)
+    signature_url = f"{version_base_url}/{sig_path.name}" if sig_path is not None else None
+
+    platforms: dict[str, dict[str, Any]] = {}
+    for target_key in sorted(emitted.keys()):
+        path = emitted[target_key]
+        platforms[target_key] = {
+            "filename": path.name,
+            "url": f"{version_base_url}/{path.name}",
+            "sha256": sha256_file(path),
+            "size_bytes": path.stat().st_size,
+        }
+
+    latest_payload = {
+        "version": version,
+        "published_at": epoch_to_iso8601(source_epoch),
+        "notes_url": f"{repository}/releases/tag/{tag}",
+        "checksums_url": f"{version_base_url}/SHA256SUMS.txt",
+        "signature_url": signature_url,
+        "platforms": platforms,
+    }
+    latest_path = out_dir / "latest.json"
+    latest_path.write_text(
+        json.dumps(latest_payload, indent=2, sort_keys=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"[manifest] {latest_path}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -178,60 +417,82 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to release matrix TOML (default: packaging/release.toml).",
     )
     parser.add_argument(
-        "--list",
-        action="store_true",
-        help="List all declared targets and their status.",
-    )
-    parser.add_argument(
         "--target",
-        help="Target id from release.toml to inspect or package.",
+        choices=("linux", "desktop", "android-root-zip", "ios-deb", "all"),
+        default=None,
+        help="Release target group to package.",
     )
     parser.add_argument(
-        "--dry-run",
+        "--finalize",
         action="store_true",
-        help="Print planned packaging steps without writing output files.",
+        help="Compute SHA256SUMS.txt, optional minisign signature, and latest.json for existing files in --out-dir.",
     )
     parser.add_argument(
         "--out-dir",
         type=Path,
         default=REPO_ROOT / "dist",
-        help="Directory for generated archives and SHA256SUMS (default: dist).",
+        help="Output directory for release artifacts (default: dist).",
     )
     parser.add_argument(
         "--bin-dir",
         type=Path,
         default=None,
-        help="Optional directory containing pre-built binaries.",
+        help="Optional directory overriding pre-built binary lookup.",
+    )
+    parser.add_argument(
+        "--version-override",
+        default=None,
+        help="Override release version instead of reading root Cargo.toml.",
     )
     parser.add_argument(
         "--source-epoch",
         type=int,
         default=None,
-        help="Override mtime epoch for deterministic archives.",
+        help="Override SOURCE_DATE_EPOCH timestamp.",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail instead of warning when compiled target binaries are missing.",
     )
     args = parser.parse_args(argv)
 
-    try:
-        manifest = load_toml(args.manifest)
-    except TomlUnavailableError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    except FileNotFoundError:
-        print(f"error: manifest not found: {args.manifest}", file=sys.stderr)
-        return 2
+    if not args.finalize and args.target is None:
+        parser.error("specify --target {linux,desktop,android-root-zip,ios-deb,all} or --finalize")
 
-    if args.list or not args.target:
-        return _list_targets(manifest)
+    manifest = load_toml(args.manifest)
+    version = _resolve_version(REPO_ROOT, args.version_override)
+    source_epoch = resolve_source_date_epoch(args.source_epoch, repo_root=REPO_ROOT)
 
-    source_epoch = _resolve_source_epoch(manifest, args.source_epoch)
-    return _package_target(
-        manifest=manifest,
-        target_id=args.target,
-        out_dir=args.out_dir,
-        bin_dir=args.bin_dir,
-        dry_run=args.dry_run,
-        source_epoch=source_epoch,
-    )
+    emitted: dict[str, Path] = {}
+    if args.finalize:
+        emitted = _discover_dist_artifacts(args.out_dir)
+    else:
+        targets = (
+            ("linux", "desktop", "android-root-zip", "ios-deb")
+            if args.target == "all"
+            else (args.target,)
+        )
+        for target in targets:
+            if target == "linux":
+                emitted.update(
+                    _package_linux(manifest, version, args.out_dir, args.bin_dir, source_epoch, args.strict)
+                )
+            elif target == "desktop":
+                emitted.update(
+                    _package_desktop(manifest, version, args.out_dir, source_epoch, args.strict)
+                )
+            elif target == "android-root-zip":
+                emitted.update(
+                    _package_android_root_zip(manifest, version, args.out_dir, args.bin_dir, source_epoch, args.strict)
+                )
+            elif target == "ios-deb":
+                emitted.update(
+                    _package_ios_deb(manifest, version, args.out_dir, args.bin_dir, source_epoch, args.strict)
+                )
+
+    _write_release_manifests(manifest, version, args.out_dir, emitted, source_epoch)
+    return 0
 
 
 if __name__ == "__main__":

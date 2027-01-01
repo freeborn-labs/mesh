@@ -1,0 +1,43 @@
+#!/bin/sh
+# Post-install script for Freeborn Mesh jailbreak .deb packages.
+# Parameterized via {{PREFIX}}:
+#   Rootful  (iphoneos-arm):    ""
+#   Rootless (iphoneos-arm64):  "/var/jb"
+#   RootHide (iphoneos-arm64e): "/var/jb"
+set -e
+
+PREFIX="{{PREFIX}}"
+DAEMON_BIN="${PREFIX}/usr/local/bin/freeborn-meshd"
+PLIST_PATH="${PREFIX}/Library/LaunchDaemons/dev.freeborn.meshd.plist"
+STATE_DIR="${PREFIX}/var/lib/freeborn-mesh"
+
+mkdir -p "$STATE_DIR"
+chmod 0700 "$STATE_DIR"
+chown 0:0 "$STATE_DIR" 2>/dev/null || true
+
+if [ -f "$DAEMON_BIN" ]; then
+  chmod 0755 "$DAEMON_BIN"
+  chown 0:0 "$DAEMON_BIN" 2>/dev/null || true
+fi
+
+if [ -f "$PLIST_PATH" ]; then
+  chmod 0644 "$PLIST_PATH"
+  chown 0:0 "$PLIST_PATH" 2>/dev/null || true
+fi
+
+for f in "$STATE_DIR"/identity.seed "$STATE_DIR"/config.toml "$STATE_DIR"/messages.enc; do
+  if [ -f "$f" ]; then
+    chmod 0600 "$f"
+    chown 0:0 "$f" 2>/dev/null || true
+  fi
+done
+
+# Load LaunchDaemon (prefer modern launchctl bootstrap, fall back to load -w)
+if [ -f "$PLIST_PATH" ] && command -v launchctl >/dev/null 2>&1; then
+  launchctl bootout system "$PLIST_PATH" >/dev/null 2>&1 || true
+  if ! launchctl bootstrap system "$PLIST_PATH" >/dev/null 2>&1; then
+    launchctl load -w "$PLIST_PATH" >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

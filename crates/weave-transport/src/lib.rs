@@ -17,16 +17,31 @@ pub use session::PeerSession;
 
 /// Integration seam for protecting underlying transport sockets from VPN routing loops
 /// (for example via Android `VpnService.protect(fd)`).
-#[cfg(unix)]
 pub trait SocketProtector: Send + Sync {
-    fn protect(&self, fd: std::os::unix::io::RawFd) -> std::io::Result<()>;
+    /// Protect a raw OS socket file descriptor so traffic bypasses the local VPN tunnel.
+    fn protect_raw_fd(&self, fd: i32) -> Result<(), TransportError>;
+
+    /// Backwards-compatible helper matching the platform `RawFd` signature.
+    #[cfg(unix)]
+    fn protect(&self, fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+        self.protect_raw_fd(fd).map_err(std::io::Error::other)
+    }
+
+    /// Backwards-compatible helper matching the non-Unix `i32` signature.
+    #[cfg(not(unix))]
+    fn protect(&self, fd: i32) -> std::io::Result<()> {
+        self.protect_raw_fd(fd).map_err(std::io::Error::other)
+    }
 }
 
-/// Integration seam for protecting underlying transport sockets from VPN routing loops
-/// (for example via Android `VpnService.protect(fd)`).
-#[cfg(not(unix))]
-pub trait SocketProtector: Send + Sync {
-    fn protect(&self, fd: i32) -> std::io::Result<()>;
+/// Default no-op socket protector for platforms that do not require VPN fd protection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopSocketProtector;
+
+impl SocketProtector for NoopSocketProtector {
+    fn protect_raw_fd(&self, _fd: i32) -> Result<(), TransportError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +62,8 @@ pub enum TransportError {
     MalformedFrame,
     #[error("no transport connected")]
     Unavailable,
+    #[error("failed to protect socket fd: {0}")]
+    SocketProtect(String),
 }
 
 #[async_trait]

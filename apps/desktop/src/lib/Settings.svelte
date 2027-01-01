@@ -15,6 +15,7 @@
     CheckCircle2,
     Monitor,
     Moon,
+    RefreshCw,
     Square,
     Sun,
     XCircle
@@ -24,7 +25,8 @@
     LauncherMode,
     MessageStorageMode,
     StatusReport,
-    StorageModeStatus
+    StorageModeStatus,
+    UpdateCheckResult
   } from '../../electron/types';
   import InfoTip from './InfoTip.svelte';
 
@@ -187,6 +189,36 @@
     details: StatusReport | null;
     error: string | null;
   } | null>(null);
+
+  let updateChecking = $state(false);
+  let updateResult = $state<UpdateCheckResult | null>(null);
+  let updateError = $state<string | null>(null);
+
+  async function runUpdateCheck() {
+    updateError = null;
+    if (!window.mesh) {
+      updateError = 'Desktop IPC bridge unavailable.';
+      return;
+    }
+    updateChecking = true;
+    try {
+      const res = await window.mesh.checkForUpdates();
+      if (res.ok && res.data) {
+        updateResult = res.data;
+        onNotify(
+          res.data.updateAvailable
+            ? `Update available: v${res.data.latestVersion}`
+            : `Up to date (v${res.data.currentVersion})`
+        );
+      } else {
+        updateResult = null;
+        updateError = res.error || 'Could not check for updates.';
+        onNotify(updateError);
+      }
+    } finally {
+      updateChecking = false;
+    }
+  }
 
   const socketDirty = $derived(
     socketInput.trim().length > 0 && socketInput.trim() !== (config?.socketPath ?? '')
@@ -711,6 +743,86 @@
   {/if}
 </section>
 
+<section class="surface-card">
+  <div class="card-head" style="align-items:center;">
+    <div class="title-row">
+      <h2 class="card-title">Updates</h2>
+      <InfoTip
+        text="Read-only check against downloads.freeborn.dev/mesh/latest.json. Only runs when clicked; never auto-downloads or executes updates."
+        label="About update checks"
+        position="right"
+      />
+      {#if updateResult}
+        <span class="meta-pill">
+          {updateResult.updateAvailable ? `v${updateResult.latestVersion} available` : 'Up to date'}
+        </span>
+      {/if}
+    </div>
+    <button
+      type="button"
+      class="ui-btn ui-btn-secondary"
+      onclick={runUpdateCheck}
+      disabled={updateChecking}
+    >
+      <RefreshCw size={14} aria-hidden="true" />
+      {updateChecking ? 'Checking…' : 'Check for Updates'}
+    </button>
+  </div>
+
+  {#if updateError}
+    <div class="surface-inset inline-feedback" style="margin-top:8px;">
+      <FieldBadge label="Error" tone="red" />
+      <span class="card-desc">{updateError}</span>
+    </div>
+  {:else if updateResult}
+    <div class="checklist">
+      <div class="check-row">
+        <span class="check-label">Current Version</span>
+        <span class="mono check-val">v{updateResult.currentVersion}</span>
+      </div>
+      <div class="check-row">
+        <span class="check-label">Latest Version</span>
+        <span class="mono check-val">v{updateResult.latestVersion}</span>
+      </div>
+      {#if updateResult.publishedAt}
+        <div class="check-row">
+          <span class="check-label">Published</span>
+          <span class="mono check-val">{updateResult.publishedAt}</span>
+        </div>
+      {/if}
+      {#if updateResult.checksumsUrl}
+        <div class="check-row">
+          <span class="check-label">Checksums</span>
+          <span class="mono check-val update-url">{updateResult.checksumsUrl}</span>
+        </div>
+      {/if}
+      {#if updateResult.signatureUrl}
+        <div class="check-row">
+          <span class="check-label">Signature</span>
+          <span class="mono check-val update-url">{updateResult.signatureUrl}</span>
+        </div>
+      {/if}
+      {#if updateResult.notesUrl}
+        <div class="check-row">
+          <span class="check-label">Release Notes</span>
+          <span class="mono check-val update-url">{updateResult.notesUrl}</span>
+        </div>
+      {/if}
+    </div>
+    <div class="surface-inset inline-feedback update-notice">
+      <FieldBadge
+        label={updateResult.minisignKeyPinned ? 'minisign' : 'minisign placeholder'}
+        tone={updateResult.minisignKeyPinned ? 'green' : 'neutral'}
+      />
+      <span class="card-desc">{updateResult.verificationNotice}</span>
+    </div>
+  {:else}
+    <div class="field-hint">
+      No automatic background update checks. Click “Check for Updates” to fetch the latest release manifest.
+    </div>
+  {/if}
+</section>
+
 <div class="settings-foot">
   <span class="field-hint">Stage 1 experimental · AGPL-3.0-or-later</span>
   <InfoTip
@@ -861,5 +973,18 @@
   .storage-confirm {
     margin-top: 12px;
     flex-wrap: wrap;
+  }
+
+  .update-notice {
+    margin-top: 12px;
+    align-items: flex-start;
+  }
+
+  .update-url {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 340px;
+    font-size: 12px;
   }
 </style>

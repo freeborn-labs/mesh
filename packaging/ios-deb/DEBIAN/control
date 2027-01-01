@@ -1,0 +1,10 @@
+Package: dev.freeborn.mesh
+Name: Freeborn Mesh Daemon
+Version: {{VERSION}}
+Architecture: {{ARCH}}
+Description: Opt-in jailbroken iOS LaunchDaemon for Freeborn Mesh (supports Rootful, Rootless, and RootHide layouts via {{PREFIX}}). Ordinary iOS devices should use the AppStore NetworkExtension build.
+Maintainer: Freeborn Labs <security@freeborn.dev>
+Author: Freeborn Labs
+Section: Networking
+Depends: firmware (>= 15.0)
+License: AGPL-3.0-or-later

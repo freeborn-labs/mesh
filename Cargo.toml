@@ -9,6 +9,7 @@ members = [
     "crates/mesh-ipc",
     "crates/mesh-daemon",
     "crates/mesh-cli",
+    "crates/weave-ffi",
 ]
 exclude = ["apps/mesh-gui"]
 

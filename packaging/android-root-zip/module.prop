@@ -1,8 +1,6 @@
-# PLANNED / NOT YET BUILT — stub metadata for future rooted Android builds.
-# Ordinary (non-rooted) Android builds must use android.net.VpnService instead.
 id=freeborn-mesh-root
-name=Freeborn Mesh (Root Module - Planned Stub)
-version=0.1.0-planned
-versionCode=1
+name=Freeborn Mesh (Root Daemon Module)
+version={{VERSION}}
+versionCode={{VERSION_CODE}}
 author=Freeborn Labs
-description=PLANNED / NOT YET BUILT: Opt-in Magisk/KernelSU/APatch module placeholder for direct TUN experiments. Do not install.
+description=Opt-in Magisk/KernelSU/APatch module running freeborn-meshd with direct /dev/tun access. Use only on rooted devices; non-rooted devices should use the stock VpnService APK.

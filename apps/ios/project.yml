@@ -1,0 +1,52 @@
+name: FreebornMesh
+options:
+  bundleIdPrefix: dev.freeborn
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+configs:
+  AppStore: release
+  Direct: release
+  Debug: debug
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  FreebornMesh:
+    type: application
+    platform: iOS
+    sources:
+      - path: FreebornMesh
+        excludes:
+          - AppStore/**
+          - Direct/**
+      - path: FreebornMesh/AppStore
+        buildPhase:
+          none: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.freeborn.mesh
+        INFOPLIST_FILE: FreebornMesh/Info.plist
+        CODE_SIGN_ENTITLEMENTS: FreebornMesh/FreebornMesh.entitlements
+    dependencies:
+      - target: FreebornMeshTunnel
+    scheme:
+      testTargets: []
+
+  FreebornMeshTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: FreebornMeshTunnel
+      - path: FreebornMesh/Models
+      - path: FreebornMesh/Services/WeaveBridge.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.freeborn.mesh.tunnel
+        INFOPLIST_FILE: FreebornMeshTunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: FreebornMeshTunnel/FreebornMeshTunnel.entitlements
